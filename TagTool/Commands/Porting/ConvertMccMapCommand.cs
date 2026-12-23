@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -27,6 +28,7 @@ using TagTool.Geometry;
 using TagTool.Geometry.BspCollisionGeometry;
 using TagTool.Havok;
 using TagTool.IO;
+using TagTool.Scripting;
 using TagTool.Serialization;
 using TagTool.Shaders;
 using TagTool.Tags;
@@ -207,12 +209,30 @@ namespace TagTool.Commands.Porting
 
             if (string.IsNullOrWhiteSpace(baseRetailMapPath))
             {
-                string[] baseCandidates = new[]
+                // Inspect the MCC map header to auto-select a matching Campaign vs Multiplayer retail 360 base map
+                bool isSinglePlayerMcc = false;
+                try
                 {
-                    Path.Combine(halo3Dir, "dlc", "odst_mythic", "sandbox.map"),
-                    Path.Combine(discMapsDir, "sandbox.map"),
-                    Path.Combine(discMapsDir, "riverworld.map")
-                };
+                    var probeMcc = GameCache.Open(new FileInfo(mccMapPath)) as GameCacheGen3;
+                    if (probeMcc?.BaseMapFile?.Header is CacheFileHeaderHalo3 ph)
+                        isSinglePlayerMcc = (short)ph.ScenarioType == (short)ScenarioMapType.SinglePlayer;
+                }
+                catch { }
+
+                string[] baseCandidates = isSinglePlayerMcc
+                    ? new[]
+                    {
+                        Path.Combine(discMapsDir, "010_jungle.map"),
+                        Path.Combine(discMapsDir, "020_base.map"),
+                        Path.Combine(halo3Dir, "dlc", "odst_mythic", "sandbox.map"),
+                        Path.Combine(discMapsDir, "riverworld.map")
+                    }
+                    : new[]
+                    {
+                        Path.Combine(halo3Dir, "dlc", "odst_mythic", "sandbox.map"),
+                        Path.Combine(discMapsDir, "sandbox.map"),
+                        Path.Combine(discMapsDir, "riverworld.map")
+                    };
                 baseRetailMapPath = baseCandidates.FirstOrDefault(File.Exists);
                 if (baseRetailMapPath == null && Directory.Exists(discMapsDir))
                 {
@@ -310,13 +330,16 @@ namespace TagTool.Commands.Porting
 
                         string srcMap = Path.Combine(outputDir, derivedStem + ".map");
                         string srcInfo = Path.Combine(outputDir, "info", derivedStem + ".mapinfo");
-                        string srcImg = Path.Combine(outputDir, "images", derivedStem + ".png");
 
                         File.Copy(srcMap, Path.Combine(modsMapsDir, derivedStem + ".map"), overwrite: true);
                         if (File.Exists(srcInfo))
                             File.Copy(srcInfo, Path.Combine(modsInfoDir, derivedStem + ".mapinfo"), overwrite: true);
-                        if (File.Exists(srcImg))
-                            File.Copy(srcImg, Path.Combine(modsImagesDir, derivedStem + ".png"), overwrite: true);
+                        foreach (var ext in new[] { ".png", ".jpg", ".jpeg" })
+                        {
+                            string srcImg = Path.Combine(outputDir, "images", derivedStem + ext);
+                            if (File.Exists(srcImg))
+                                File.Copy(srcImg, Path.Combine(modsImagesDir, derivedStem + ext), overwrite: true);
+                        }
 
                         Console.WriteLine($"Installed converted map bundle into: {modsMapsDir}");
                     }
@@ -578,22 +601,26 @@ namespace TagTool.Commands.Porting
                         return (srgb ? unchecked((int)0x1A207F75) : unchecked((int)0x1A200154), 4, 4, 16, 2);
                     case BitmapFormat.Dxn:
                         return (unchecked((int)0x1A215571), 4, 4, 16, 2);
+                    case BitmapFormat.DxnMonoAlpha:
+                        return (srgb ? unchecked((int)0x08007F71) : unchecked((int)0x08000171), 4, 4, 16, 2);
+                    case BitmapFormat.Ctx1:
+                        return (unchecked((int)0x1A21557C), 4, 4, 8, 2);
                     case BitmapFormat.Dxt5a:
                         return (srgb ? unchecked((int)0x1A207F7B) : unchecked((int)0x1A20017B), 4, 4, 8, 2);
                     case BitmapFormat.Dxt5aAlpha:
-                        return (unchecked((int)0x1C90017B), 4, 4, 8, 2);
+                        return (srgb ? unchecked((int)0x1C907F7B) : unchecked((int)0x1C90017B), 4, 4, 8, 2);
                     case BitmapFormat.Dxt5aMono:
                         return (srgb ? unchecked((int)0x2A207F7B) : unchecked((int)0x2A20017B), 4, 4, 8, 2);
                     case BitmapFormat.Dxt3aAlpha:
-                        return (unchecked((int)0x1C90017A), 4, 4, 8, 2);
+                        return (srgb ? unchecked((int)0x1C907F7A) : unchecked((int)0x1C90017A), 4, 4, 8, 2);
                     case BitmapFormat.Dxt3aMono:
                         return (srgb ? unchecked((int)0x2A207F7A) : unchecked((int)0x2A20017A), 4, 4, 8, 2);
                     case BitmapFormat.A8R8G8B8:
                         return (srgb ? unchecked((int)0x18287FB2) : unchecked((int)0x18280186), 1, 1, 4, 4);
                     case BitmapFormat.X8R8G8B8:
-                        return (srgb ? unchecked((int)0x18287FB2) : unchecked((int)0x18280186), 1, 1, 4, 4);
+                        return (srgb ? unchecked((int)0x28287FB2) : unchecked((int)0x28280186), 1, 1, 4, 4);
                     case BitmapFormat.A8:
-                        return (unchecked((int)0x04900102), 1, 1, 1, 1);
+                        return (srgb ? unchecked((int)0x04907F02) : unchecked((int)0x04900102), 1, 1, 1, 1);
                     case BitmapFormat.Y8:
                         return (srgb ? unchecked((int)0x28007F02) : unchecked((int)0x28000102), 1, 1, 1, 1);
                     case BitmapFormat.AY8:
@@ -602,8 +629,18 @@ namespace TagTool.Commands.Porting
                         return (srgb ? unchecked((int)0x08007F4A) : unchecked((int)0x0800014A), 1, 1, 2, 2);
                     case BitmapFormat.V8U8:
                         return (unchecked((int)0x2D20AB4A), 1, 1, 2, 2);
+                    case BitmapFormat.V16U16:
+                        // GPUTEXTUREFORMAT_16_16 (25 = 0x19), signed (0xAA00), tiled (0x100), 8in16 endian (0x40)
+                        return (unchecked((int)0x2D20AB59), 1, 1, 4, 2);
+                    case BitmapFormat.Abgrfp16:
+                        // GPUTEXTUREFORMAT_16_16_16_16_EXPAND (29 = 0x1D), tiled (0x100), 8in16 endian (0x40)
+                        return (unchecked((int)0x1A22AB5D), 1, 1, 8, 2);
+                    case BitmapFormat.R5G6B5:
+                        return (srgb ? unchecked((int)0x28287F44) : unchecked((int)0x28280144), 1, 1, 2, 2);
+                    case BitmapFormat.A1R5G5B5:
+                        return (srgb ? unchecked((int)0x18287F43) : unchecked((int)0x18280143), 1, 1, 2, 2);
                     case BitmapFormat.A4R4G4B4:
-                        return (unchecked((int)0x18287F4F), 1, 1, 2, 2);
+                        return (srgb ? unchecked((int)0x18287F4F) : unchecked((int)0x1828014F), 1, 1, 2, 2);
                     default:
                         throw new NotSupportedException($"Unsupported MCC bitmap format for Xbox 360 conversion: {fmt}");
                 }
@@ -1568,19 +1605,11 @@ namespace TagTool.Commands.Porting
                 return dest.StringTableGen3.AddString(s);
             }
 
-            // Find best matching retail 360 rmt2 name for an MCC rmt2 name
+            // Find best matching retail 360 rmt2 name for an MCC rmt2 name across all H3EK shader families
             string ResolveRetailRmt2Name(string mccRmt2Name)
             {
                 if (string.IsNullOrEmpty(mccRmt2Name)) return null;
                 if (retailRmt2Donor.ContainsKey(mccRmt2Name)) return mccRmt2Name;
-
-                // Halo 3 MCC added 3 trailing _0_0_0 categories to shaders\shader_templates\...
-                if (mccRmt2Name.EndsWith("_0_0_0"))
-                {
-                    string trimmed = mccRmt2Name.Substring(0, mccRmt2Name.Length - 6);
-                    if (retailRmt2Donor.ContainsKey(trimmed))
-                        return trimmed;
-                }
 
                 // Parse prefix (e.g. "shaders\shader_templates\") and option array
                 int lastSlash = mccRmt2Name.LastIndexOf('\\');
@@ -1590,28 +1619,95 @@ namespace TagTool.Commands.Porting
                 var srcOpts = suffix.Split('_', StringSplitOptions.RemoveEmptyEntries)
                     .Select(s => int.TryParse(s, out int v) ? v : -1).ToArray();
 
-                // Normalize MCC-only shader material_model options (Cat[4] = 9..16) to their retail 360 equivalents
-                // so cook_torrance_pbr_maps (10) etc. map cleanly to cook_torrance (1) instead of two_lobe_phong (2)
-                // or single_lobe_phong (7), preventing broken yellow/blown-out foliage & metal specular!
-                if (folder.Equals(@"shaders\shader_templates\", StringComparison.OrdinalIgnoreCase) && srcOpts.Length > 4)
-                {
-                    int mm = srcOpts[4];
-                    if (mm == 9 || mm == 10 || mm == 11 || mm == 13 || mm == 14 || mm == 15 || mm == 16)
-                        srcOpts[4] = 1; // cook_torrance
-                    else if (mm == 12)
-                        srcOpts[4] = 2; // two_lobe_phong
+                // Normalize MCC/H3EK-only category options to their exact retail Xbox 360 Halo 3 equivalents
+                // derived directly from H3EK's rmdf definitions across all shader families!
+                int targetCatLen = srcOpts.Length;
+                int[] weights;
 
-                    // Check exact retail match after normalizing material_model (both 10-cat and full length)
-                    int retLen = Math.Min(srcOpts.Length, 10);
-                    string normExact = folder + "_" + string.Join("_", srcOpts.Take(retLen));
-                    if (retailRmt2Donor.ContainsKey(normExact))
-                        return normExact;
+                if (folder.Equals(@"shaders\shader_templates\", StringComparison.OrdinalIgnoreCase))
+                {
+                    // MCC shader has 13 cats (added [10]=distortion, [11]=soft_fade, [12]=misc_attr_animation); 360 has 10.
+                    targetCatLen = Math.Min(srcOpts.Length, 10);
+                    if (srcOpts.Length > 0 && srcOpts[0] >= 10)
+                    {
+                        int a = srcOpts[0];
+                        if (a == 10 || a == 12 || a == 15) srcOpts[0] = 4; // two_change_color
+                        else if (a == 11 || a == 13 || a == 14 || a == 16) srcOpts[0] = 5; // color_mask
+                        else if (a == 18) srcOpts[0] = 3; // two_detail
+                        else srcOpts[0] = 0; // default
+                    }
+                    if (srcOpts.Length > 1 && srcOpts[1] >= 3)
+                        srcOpts[1] = 2; // detail_masked / detail_plus_detail_masked / detail_unorm -> detail
+                    if (srcOpts.Length > 3 && srcOpts[3] >= 3)
+                        srcOpts[3] = 1; // specular_mask_from_color_texture -> specular_mask_from_diffuse
+                    if (srcOpts.Length > 4 && srcOpts[4] >= 8)
+                    {
+                        int mm = srcOpts[4];
+                        if (mm == 12) srcOpts[4] = 2; // two_lobe_phong_tint_map -> two_lobe_phong
+                        else srcOpts[4] = 1; // car_paint (8) & cook_torrance_* (9..16) -> cook_torrance
+                    }
+                    if (srcOpts.Length > 5 && srcOpts[5] >= 4)
+                        srcOpts[5] = srcOpts[5] == 5 ? 3 : 1; // from_flat_exture_as_cubemap -> from_flat_texture; custom_map -> per_pixel
+                    if (srcOpts.Length > 6 && srcOpts[6] >= 9)
+                        srcOpts[6] = srcOpts[6] == 11 ? 4 : 1; // illum_change_color -> change_color; *_four_cc -> simple
+                    weights = new[] { 8, 5, 10, 6, 10, 3, 6, 15, 2, 2 };
+                }
+                else if (folder.Equals(@"shaders\halogram_templates\", StringComparison.OrdinalIgnoreCase))
+                {
+                    // MCC halogram has 9 cats (added [7]=distortion, [8]=soft_fade); 360 has 7.
+                    targetCatLen = Math.Min(srcOpts.Length, 7);
+                    if (srcOpts.Length > 1 && srcOpts[1] >= 10)
+                    {
+                        int si = srcOpts[1];
+                        if (si == 10 || si == 11) srcOpts[1] = 5; // ml_add_four/five_change_color -> multilayer_additive
+                        else if (si == 12) srcOpts[1] = 3; // plasma_wide_and_sharp_five_change_color -> plasma
+                        else srcOpts[1] = 1; // self_illum_holograms -> simple
+                    }
+                    weights = new[] { 8, 10, 15, 4, 6, 5, 4 };
+                }
+                else if (folder.Equals(@"shaders\terrain_templates\", StringComparison.OrdinalIgnoreCase))
+                {
+                    // MCC terrain added Cat[2..4] options 3..7 (self_illum/heightmap/two_detail/up_vector); 360 has 0..2.
+                    for (int m = 2; m <= 4 && m < srcOpts.Length; m++)
+                    {
+                        if (srcOpts[m] == 3 || srcOpts[m] == 6) srcOpts[m] = 1; // diffuse_only
+                        else if (srcOpts[m] >= 4) srcOpts[m] = 2; // diffuse_plus_specular
+                    }
+                    weights = new[] { 10, 8, 8, 8, 8, 4 };
+                }
+                else if (folder.Equals(@"shaders\water_templates\", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (srcOpts.Length > 2 && srcOpts[2] >= 3) srcOpts[2] = 1; // static_ssr -> static
+                    if (srcOpts.Length > 7 && srcOpts[7] >= 3) srcOpts[7] = 1; // foam both -> auto
+                    weights = new[] { 10, 8, 8, 8, 6, 4, 6, 5 };
+                }
+                else if (folder.Equals(@"shaders\decal_templates\", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (srcOpts.Length > 2 && srcOpts[2] >= 2) srcOpts[2] = 0; // transparent -> pre_lighting
+                    if (srcOpts.Length > 5 && srcOpts[5] >= 3) srcOpts[5] = 1; // tinting fallback
+                    weights = new[] { 10, 15, 6, 5, 5, 4 };
+                }
+                else if (folder.Equals(@"shaders\particle_templates\", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (srcOpts.Length > 2 && srcOpts[2] >= 3) srcOpts[2] = 1; // distortion_diffuse -> distortion
+                    weights = new[] { 10, 15, 8, 10, 4, 6, 4, 6, 5, 6 };
+                }
+                else if (folder.Equals(@"shaders\custom_templates\", StringComparison.OrdinalIgnoreCase))
+                {
+                    targetCatLen = Math.Min(srcOpts.Length, 10);
+                    weights = new[] { 8, 5, 10, 6, 10, 3, 6, 15, 2, 2 };
+                }
+                else
+                {
+                    weights = new[] { 10, 10, 8, 8, 6, 6, 4, 4 };
                 }
 
+                // Check exact retail match after normalizing & trimming MCC-only trailing categories
+                string normExact = folder + "_" + string.Join("_", srcOpts.Take(targetCatLen));
+                if (retailRmt2Donor.ContainsKey(normExact))
+                    return normExact;
+
                 // Score all retail rmt2 in same folder by category similarity
-                // Shader categories: [0]=albedo, [1]=bump, [2]=alpha_test, [3]=specular, [4]=material_model,
-                //                    [5]=env_map, [6]=self_illum, [7]=blend_mode, [8]=parallax, [9]=misc
-                int[] weights = { 8, 5, 10, 6, 10, 3, 6, 15, 2, 2 };
                 string bestName = null;
                 int bestScore = int.MinValue;
 
@@ -1622,7 +1718,7 @@ namespace TagTool.Commands.Porting
                         .Split('_', StringSplitOptions.RemoveEmptyEntries)
                         .Select(s => int.TryParse(s, out int v) ? v : -1).ToArray();
                     int score = 0;
-                    int n = Math.Min(srcOpts.Length, candOpts.Length);
+                    int n = Math.Min(targetCatLen, candOpts.Length);
                     for (int i = 0; i < n; i++)
                     {
                         int w = i < weights.Length ? weights[i] : 1;
@@ -1635,6 +1731,13 @@ namespace TagTool.Commands.Porting
                         bestScore = score;
                         bestName = candidate;
                     }
+                }
+                if (bestName == null)
+                {
+                    // Safe fallback for MCC-only template folders not present in Halo 3 Retail 360 (e.g. screen_templates)
+                    if (retailRmt2Donor.ContainsKey(@"shaders\shader_templates\_0_1_0_0_0_0_0_0_0_0"))
+                        return @"shaders\shader_templates\_0_1_0_0_0_0_0_0_0_0";
+                    return retailRmt2Donor.Keys.FirstOrDefault(k => k.StartsWith(@"shaders\shader_templates\", StringComparison.OrdinalIgnoreCase));
                 }
                 return bestName;
             }
@@ -3023,7 +3126,7 @@ namespace TagTool.Commands.Porting
                     var srcOpts = sp.Template.Name.Substring(sp.Template.Name.LastIndexOf('\\') + 1)
                         .Split('_', StringSplitOptions.RemoveEmptyEntries);
                     if (srcOpts.Length > 4 && int.TryParse(srcOpts[4], out int srcMm))
-                        isMccPbrMaterial = srcMm >= 9 && srcMm <= 16 && srcMm != 12;
+                        isMccPbrMaterial = srcMm >= 8 && srcMm <= 16 && srcMm != 12;
                 }
 
                 // Remap RealConstants first (so TextureTransformConstantIndex can be remapped accurately!)
@@ -3246,6 +3349,23 @@ namespace TagTool.Commands.Porting
                         }
                         catch { }
                     }
+                    else if (srcCache == mcc && groupStr == "unic")
+                    {
+                        try
+                        {
+                            var mccUnicCheck = mcc.Deserialize<MultilingualUnicodeStringList>(mccStream, (CachedTagGen3)srcTag);
+                            var dstUnicCheck = dest.Deserialize<MultilingualUnicodeStringList>(destStream, existingDest);
+                            int mStr = mccUnicCheck.Strings?.Count ?? 0;
+                            int dStr = dstUnicCheck.Strings?.Count ?? 0;
+                            if (mStr > dStr)
+                            {
+                                mccHasMoreSpriteContent = true;
+                                overwriteDestSlot = existingDest;
+                                Console.WriteLine($"  [upgrade MCC unic] {key}: MCC strings={mStr} > 360 strings={dStr} (updating in-place)");
+                            }
+                        }
+                        catch { }
+                    }
                     if (!mccHasMoreSpriteContent)
                     {
                         portedByKey[key] = existingDest;
@@ -3254,10 +3374,14 @@ namespace TagTool.Commands.Porting
                     }
                 }
 
-                // 4. Skip MCC-only tag groups that do not exist in Halo 3 Xbox 360
-                if (groupStr == "rsod" || groupStr == "Lbsp")
+                // 4. Skip MCC-only & ODST-only tag groups that do not exist in Halo 3 Retail Xbox 360
+                if (groupStr == "rsod" || groupStr == "Lbsp" || groupStr == "cmpu" ||
+                    groupStr == "aigl" || groupStr == "form" || groupStr == "sqtm" ||
+                    groupStr == "sdzg" || groupStr == "rmss" || groupStr == "vmdx" ||
+                    groupStr == "gpdt" || groupStr == "achi" || groupStr == "siin" ||
+                    groupStr == "argd" || groupStr == "fwtg" || groupStr == "chdg")
                 {
-                    // Lbsp is embedded inline into sLdT.Lightmaps in Halo 3 Retail 360
+                    // Lbsp is embedded inline into sLdT.Lightmaps; cmpu/rsod/ODST groups are not in H3 Retail 360
                     return null;
                 }
 
@@ -3725,8 +3849,265 @@ namespace TagTool.Commands.Porting
             if (mccScnr.StructureBsps != null && mccScnr.StructureBsps.Count == 1 && mccScnr.ZoneSets != null && mccScnr.ZoneSets.Count > 1)
                 mccScnr.ZoneSets = new List<Scenario.ZoneSet> { mccScnr.ZoneSets[0] };
 
+            // Convert MCC little-endian Halo Scripts (HsSyntaxNode.Data) -> Xbox 360 big-endian,
+            // remapping all tag DatumHandles (destTag.ID) and StringIds referenced by scripts!
+            if (mccScnr.ScriptExpressions != null && mccScnr.ScriptExpressions.Count > 0)
+            {
+                int remappedScriptTags = 0, remappedScriptSids = 0, swappedScriptExprs = 0;
+                foreach (var expr in mccScnr.ScriptExpressions)
+                {
+                    if (expr == null || expr.Opcode == 0xBABA || expr.Data == null || expr.Data.Length < 4)
+                        continue;
+
+                    if (expr.Flags == HsSyntaxNodeFlags.Expression)
+                    {
+                        switch (expr.ValueType)
+                        {
+                            case HsType.Sound:
+                            case HsType.Effect:
+                            case HsType.Damage:
+                            case HsType.LoopingSound:
+                            case HsType.AnimationGraph:
+                            case HsType.DamageEffect:
+                            case HsType.ObjectDefinition:
+                            case HsType.Bitmap:
+                            case HsType.Shader:
+                            case HsType.RenderModel:
+                            case HsType.StructureDefinition:
+                            case HsType.LightmapDefinition:
+                            case HsType.CinematicDefinition:
+                            case HsType.CinematicSceneDefinition:
+                            case HsType.BinkDefinition:
+                            case HsType.AnyTag:
+                            case HsType.AnyTagNotResolving:
+                            {
+                                uint mccDatum = BinaryPrimitives.ReadUInt32LittleEndian(expr.Data);
+                                uint destDatum = 0xFFFFFFFFu;
+                                if (mccDatum != 0xFFFFFFFFu)
+                                {
+                                    var srcRefTag = mcc.TagCache.GetTag((int)(mccDatum & 0xFFFFu));
+                                    if (srcRefTag != null)
+                                    {
+                                        var dstRefTag = PortTagFromSource(mcc, mccStream, srcRefTag);
+                                        if (dstRefTag != null)
+                                            destDatum = dstRefTag.ID;
+                                    }
+                                }
+                                BinaryPrimitives.WriteUInt32BigEndian(expr.Data, destDatum);
+                                remappedScriptTags++;
+                                continue;
+                            }
+
+                            case HsType.StringId:
+                            case HsType.AiLine when BinaryPrimitives.ReadInt32LittleEndian(expr.Data) != -1:
+                            {
+                                uint mccSid = BinaryPrimitives.ReadUInt32LittleEndian(expr.Data);
+                                var dstSid = RemapStringId(mcc, new StringId(mccSid));
+                                BinaryPrimitives.WriteUInt32BigEndian(expr.Data, dstSid.Value);
+                                remappedScriptSids++;
+                                continue;
+                            }
+                        }
+                    }
+
+                    // Determine byte width to reverse from MCC LE -> Xbox 360 BE
+                    int dataSize;
+                    if (expr.Flags == HsSyntaxNodeFlags.Expression)
+                    {
+                        switch (expr.ValueType)
+                        {
+                            case HsType.Object:
+                            case HsType.Unit:
+                            case HsType.Vehicle:
+                            case HsType.Weapon:
+                            case HsType.Device:
+                            case HsType.Scenery:
+                            case HsType.EffectScenery:
+                                dataSize = 2;
+                                break;
+                            case HsType.Ai:
+                                dataSize = 4;
+                                break;
+                            default:
+                                dataSize = ScriptInfo.GetScriptExpressionDataLength(expr);
+                                break;
+                        }
+                    }
+                    else if (expr.Flags == HsSyntaxNodeFlags.GlobalsReference)
+                    {
+                        dataSize = (expr.Data[2] == 0xFF && expr.Data[3] == 0xFF) ? 2 : 4;
+                    }
+                    else
+                    {
+                        dataSize = ScriptInfo.GetScriptExpressionDataLength(expr);
+                    }
+
+                    if (dataSize > 1 && dataSize <= expr.Data.Length)
+                    {
+                        Array.Reverse(expr.Data, 0, dataSize);
+                        swappedScriptExprs++;
+                    }
+                }
+                Console.WriteLine($"  [convert MCC scripts -> 360 BE] {mccScnr.Scripts?.Count ?? 0} scripts, {mccScnr.ScriptExpressions.Count} exprs (tags={remappedScriptTags}, stringIds={remappedScriptSids}, swapped={swappedScriptExprs}).");
+            }
+
             // Clear MCC-only or non-360 fields if needed, and remap entire Scenario graph
             RemapObjectGraph(mcc, mccStream, mccScnr, true);
+
+            // Auto-sync custom H3EK Globals (matg: custom player bipeds / FP arms / grenades)
+            // and MultiplayerGlobals (mulg: custom GameVariantWeapons / GameVariantVehicles)
+            // so total-conversion & custom-asset H3EK mods (e.g. H3CE Blood Gulch, Ascension, CE Chief)
+            // automatically spawn with their authored custom player models, grenades, and starting weapons!
+            bool IsCustomMccTag(CachedTag t)
+            {
+                if (t == null || string.IsNullOrEmpty(t.Name)) return false;
+                string k = $"{t.Name}.{t.Group.Tag}";
+                return !destTagIndex.ContainsKey(k) && !retailTagDonor.ContainsKey(k);
+            }
+
+            var mccMatgTag = mcc.TagCache.FindFirstInGroup("matg");
+            var destMatgTag = dest.TagCacheGen3.GlobalInstances.TryGetValue(new Tag("matg"), out var dmt) ? dmt : null;
+            if (mccMatgTag != null && destMatgTag != null)
+            {
+                try
+                {
+                    var mccMatg = mcc.Deserialize<Globals>(mccStream, (CachedTagGen3)mccMatgTag);
+                    var destMatg = dest.Deserialize<Globals>(destStream, destMatgTag);
+                    bool matgModified = false;
+
+                    if (mccMatg.PlayerRepresentation != null && destMatg.PlayerRepresentation != null)
+                    {
+                        int nRep = Math.Min(mccMatg.PlayerRepresentation.Count, destMatg.PlayerRepresentation.Count);
+                        for (int i = 0; i < nRep; i++)
+                        {
+                            var mp = mccMatg.PlayerRepresentation[i];
+                            var dp = destMatg.PlayerRepresentation[i];
+                            if (IsCustomMccTag(mp.ThirdPersonUnit))
+                            {
+                                dp.ThirdPersonUnit = PortTagFromSource(mcc, mccStream, mp.ThirdPersonUnit);
+                                dp.ThirdPersonVariant = RemapStringId(mcc, mp.ThirdPersonVariant);
+                                matgModified = true;
+                                Console.WriteLine($"  [custom H3EK matg] PlayerRepresentation[{i}].ThirdPersonUnit -> {mp.ThirdPersonUnit.Name}");
+                            }
+                            if (IsCustomMccTag(mp.FirstPersonHands))
+                            {
+                                dp.FirstPersonHands = PortTagFromSource(mcc, mccStream, mp.FirstPersonHands);
+                                matgModified = true;
+                                Console.WriteLine($"  [custom H3EK matg] PlayerRepresentation[{i}].FirstPersonHands -> {mp.FirstPersonHands.Name}");
+                            }
+                            if (IsCustomMccTag(mp.FirstPersonBody))
+                            {
+                                dp.FirstPersonBody = PortTagFromSource(mcc, mccStream, mp.FirstPersonBody);
+                                matgModified = true;
+                            }
+                        }
+                    }
+
+                    if (mccMatg.Grenades != null && destMatg.Grenades != null)
+                    {
+                        int nGren = Math.Min(mccMatg.Grenades.Count, destMatg.Grenades.Count);
+                        for (int i = 0; i < nGren; i++)
+                        {
+                            var mg = mccMatg.Grenades[i];
+                            var dg = destMatg.Grenades[i];
+                            if (IsCustomMccTag(mg.Equipment) || IsCustomMccTag(mg.Projectile))
+                            {
+                                if (mg.Equipment != null) dg.Equipment = PortTagFromSource(mcc, mccStream, mg.Equipment);
+                                if (mg.Projectile != null) dg.Projectile = PortTagFromSource(mcc, mccStream, mg.Projectile);
+                                if (mg.ThrowingEffect != null) dg.ThrowingEffect = PortTagFromSource(mcc, mccStream, mg.ThrowingEffect);
+                                matgModified = true;
+                                Console.WriteLine($"  [custom H3EK matg] Grenades[{i}] -> {mg.Equipment?.Name}");
+                            }
+                        }
+                    }
+
+                    if (matgModified)
+                        pendingTagWrites.Add((destMatgTag, destMatg, new List<TagResourceReference>()));
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"  [WARN] Skipped custom matg sync: {ex.Message}");
+                }
+            }
+
+            var mccMulgTag = mcc.TagCache.FindFirstInGroup("mulg");
+            var destMulgTag = (CachedTagGen3)dest.TagCache.FindFirstInGroup("mulg");
+            if (mccMulgTag != null && destMulgTag != null)
+            {
+                try
+                {
+                    var mccMulg = mcc.Deserialize<MultiplayerGlobals>(mccStream, (CachedTagGen3)mccMulgTag);
+                    var destMulg = dest.Deserialize<MultiplayerGlobals>(destStream, destMulgTag);
+                    var mU = mccMulg.Universal?.FirstOrDefault();
+                    var dU = destMulg.Universal?.FirstOrDefault();
+                    bool mulgModified = false;
+
+                    if (mU != null && dU != null)
+                    {
+                        if (mU.GameVariantWeapons != null && dU.GameVariantWeapons != null)
+                        {
+                            foreach (var mw in mU.GameVariantWeapons)
+                            {
+                                if (!IsCustomMccTag(mw.Weapon)) continue;
+                                string slotName = mcc.StringTable.GetString(mw.Name) ?? "";
+                                var existingSlot = dU.GameVariantWeapons.FirstOrDefault(dw =>
+                                    string.Equals(dest.StringTable.GetString(dw.Name) ?? "", slotName, StringComparison.OrdinalIgnoreCase));
+                                if (existingSlot != null)
+                                {
+                                    existingSlot.Weapon = PortTagFromSource(mcc, mccStream, mw.Weapon);
+                                    mulgModified = true;
+                                    Console.WriteLine($"  [custom H3EK mulg] GameVariantWeapon[{slotName}] -> {mw.Weapon.Name}");
+                                }
+                                else if (portedByKey.ContainsKey($"{mw.Weapon.Name}.{mw.Weapon.Group.Tag}"))
+                                {
+                                    dU.GameVariantWeapons.Add(new MultiplayerGlobals.MultiplayerUniversalBlock.GameVariantWeapon
+                                    {
+                                        Name = RemapStringId(mcc, mw.Name),
+                                        RandomChance = mw.RandomChance,
+                                        Weapon = PortTagFromSource(mcc, mccStream, mw.Weapon)
+                                    });
+                                    mulgModified = true;
+                                    Console.WriteLine($"  [custom H3EK mulg] +GameVariantWeapon[{slotName}] -> {mw.Weapon.Name}");
+                                }
+                            }
+                        }
+
+                        if (mU.GameVariantVehicles != null && dU.GameVariantVehicles != null)
+                        {
+                            foreach (var mv in mU.GameVariantVehicles)
+                            {
+                                if (!IsCustomMccTag(mv.Vehicle)) continue;
+                                string slotName = mcc.StringTable.GetString(mv.Name) ?? "";
+                                var existingSlot = dU.GameVariantVehicles.FirstOrDefault(dv =>
+                                    string.Equals(dest.StringTable.GetString(dv.Name) ?? "", slotName, StringComparison.OrdinalIgnoreCase));
+                                if (existingSlot != null)
+                                {
+                                    existingSlot.Vehicle = PortTagFromSource(mcc, mccStream, mv.Vehicle);
+                                    mulgModified = true;
+                                    Console.WriteLine($"  [custom H3EK mulg] GameVariantVehicle[{slotName}] -> {mv.Vehicle.Name}");
+                                }
+                                else if (portedByKey.ContainsKey($"{mv.Vehicle.Name}.{mv.Vehicle.Group.Tag}"))
+                                {
+                                    dU.GameVariantVehicles.Add(new MultiplayerGlobals.MultiplayerUniversalBlock.GameVariantVehicle
+                                    {
+                                        Name = RemapStringId(mcc, mv.Name),
+                                        Vehicle = PortTagFromSource(mcc, mccStream, mv.Vehicle)
+                                    });
+                                    mulgModified = true;
+                                    Console.WriteLine($"  [custom H3EK mulg] +GameVariantVehicle[{slotName}] -> {mv.Vehicle.Name}");
+                                }
+                            }
+                        }
+                    }
+
+                    if (mulgModified)
+                        pendingTagWrites.Add((destMulgTag, destMulg, new List<TagResourceReference>()));
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"  [WARN] Skipped custom mulg sync: {ex.Message}");
+                }
+            }
 
             Console.WriteLine($"  Porting stats: {countReused} reused from base, {countDonor} copied from retail 360 donors, {countConverted} converted from MCC, {countFallback} MCC fallbacks.");
 
@@ -4411,7 +4792,13 @@ namespace TagTool.Commands.Porting
             // 6. GENERATE BIG-ENDIAN XBOX 360 .MAPINFO BLF (Halo 3 Reloaded MODDING.md)
             // =============================================================================
             Console.WriteLine("\n[6/7] Generating Xbox 360 big-endian .mapinfo BLF...");
-            string mccMapInfoPath = Path.ChangeExtension(MccMapPath, ".mapinfo");
+            string mccMapDirForInfo = Path.GetDirectoryName(MccMapPath) ?? "";
+            string[] mccMapInfoCandidates = new[]
+            {
+                Path.ChangeExtension(MccMapPath, ".mapinfo"),
+                Path.Combine(mccMapDirForInfo, "info", mapStem + ".mapinfo")
+            };
+            string mccMapInfoPath = mccMapInfoCandidates.FirstOrDefault(File.Exists) ?? mccMapInfoCandidates[0];
             string displayName = char.ToUpperInvariant(mapStem[0]) + mapStem.Substring(1);
             string displayDesc = $"Converted from Halo: MCC ({mapStem}).";
             BlfScenario.GameEngineTeams teams = new BlfScenario.GameEngineTeams
@@ -4471,7 +4858,9 @@ namespace TagTool.Commands.Porting
             outBlf.Scenario.MapId = finalMapId;
             outBlf.Scenario.MapFlags = BlfScenario.BlfScenarioFlags.Visible
                                      | BlfScenario.BlfScenarioFlags.GeneratesFilm
-                                     | BlfScenario.BlfScenarioFlags.IsMultiplayer;
+                                     | (mccScnr.MapType == ScenarioMapType.SinglePlayer
+                                         ? BlfScenario.BlfScenarioFlags.IsCampaign
+                                         : BlfScenario.BlfScenarioFlags.IsMultiplayer);
             outBlf.Scenario.ScenarioPath = mapStem;      // plain stem (MODDING.md)
             outBlf.Scenario.ImageFileBase = mapStem;     // plain stem (MODDING.md)
             outBlf.Scenario.SortOrder = 0;
@@ -4489,24 +4878,33 @@ namespace TagTool.Commands.Porting
             Console.WriteLine($"  Wrote {outMapInfoPath} ({new FileInfo(outMapInfoPath).Length} bytes, MapId={finalMapId}, Name=\"{displayName}\")");
 
             // =============================================================================
-            // 7. COPY PREVIEW IMAGE PNG (IF PRESENT IN H3EK)
+            // 7. COPY PREVIEW IMAGE PNG/JPG (IF PRESENT IN H3EK)
             // =============================================================================
             Console.WriteLine("[7/7] Checking for preview image...");
-            string[] candidatePngs = new[]
+            string mccImgRoot = Path.GetDirectoryName(MccMapPath) ?? "";
+            string[] candidateImages = new[]
             {
-                Path.Combine(Path.GetDirectoryName(MccMapPath), "assets", "assets", "maps", "small", mapStem + ".png"),
-                Path.Combine(Path.GetDirectoryName(MccMapPath), "assets", "assets", "maps", "large", mapStem + ".png"),
-                Path.ChangeExtension(MccMapPath, ".png")
+                Path.Combine(mccImgRoot, "assets", "assets", "maps", "small", mapStem + ".png"),
+                Path.Combine(mccImgRoot, "assets", "assets", "maps", "large", mapStem + ".png"),
+                Path.Combine(mccImgRoot, "images", mapStem + ".png"),
+                Path.ChangeExtension(MccMapPath, ".png"),
+                Path.Combine(mccImgRoot, "assets", "assets", "maps", "small", mapStem + ".jpg"),
+                Path.Combine(mccImgRoot, "assets", "assets", "maps", "large", mapStem + ".jpg"),
+                Path.Combine(mccImgRoot, "images", mapStem + ".jpg"),
+                Path.ChangeExtension(MccMapPath, ".jpg"),
+                Path.ChangeExtension(MccMapPath, ".jpeg")
             };
-            string foundPng = candidatePngs.FirstOrDefault(File.Exists);
-            if (foundPng != null)
+            string foundImg = candidateImages.FirstOrDefault(File.Exists);
+            if (foundImg != null)
             {
-                File.Copy(foundPng, outImagePath, overwrite: true);
-                Console.WriteLine($"  Copied preview image: {foundPng} -> {outImagePath}");
+                string destImgExt = Path.GetExtension(foundImg).ToLowerInvariant();
+                string finalOutImgPath = Path.Combine(OutputDir, "images", mapStem + destImgExt);
+                File.Copy(foundImg, finalOutImgPath, overwrite: true);
+                Console.WriteLine($"  Copied preview image: {foundImg} -> {finalOutImgPath}");
             }
             else
             {
-                Console.WriteLine("  No preview PNG found alongside source map (optional).");
+                Console.WriteLine("  No preview PNG/JPG found alongside source map (optional).");
             }
 
             // Final sanity verification: reopen the output .map with TagTool to verify structure
