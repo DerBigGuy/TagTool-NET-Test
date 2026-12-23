@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using TagTool.Tags;
 using TagTool.Tags.Resources;
 
@@ -36,6 +36,11 @@ namespace TagTool.Cache.Resources
         public abstract TagResourceReference CreateBitmapInterleavedResource(BitmapTextureInterleavedInteropResource bitmapResourceDefinition);
         public abstract TagResourceReference CreateStructureBspResource(StructureBspTagResources sbspResource);
         public abstract TagResourceReference CreateStructureBspCacheFileResource(StructureBspCacheFileTagResources sbspCacheFileResource);
+
+        public virtual void ReplaceResource(TagResourceReference resourceReference, object resourceDefinition)
+        {
+            throw new NotImplementedException();
+        }
     }
 
 }

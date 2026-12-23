@@ -17,7 +17,7 @@ namespace TagTool.Serialization
     {
         public const int DefaultResourceAlign = 0;
 
-        public ResourceSerializer(CacheVersion version, CachePlatform cachePlatform) : base(version, cachePlatform) {  }
+        public ResourceSerializer(CacheVersion version, CachePlatform cachePlatform, EndianFormat format = EndianFormat.LittleEndian) : base(version, cachePlatform, format) {  }
 
         /// <summary>
         /// Serializes a tag structure into a context.
@@ -37,6 +37,7 @@ namespace TagTool.Serialization
             context.BeginSerialize(info);
             var tagStream = new MemoryStream();
             var structBlock = (ResourceDefinitionSerializationContext.ResourceDefinitionDataBlock)context.CreateBlock();
+            structBlock.Writer.Format = Format;
             structBlock.BlockType = resourceContext.InitialAddressType;
             SerializeStruct(context, tagStream, structBlock, info, tagStructure);
 
@@ -85,6 +86,10 @@ namespace TagTool.Serialization
             }
 
             CacheAddressType addressType = tagData.AddressType;
+            if (addressType == CacheAddressType.Memory)
+                addressType = CacheAddressType.Data;
+            if (resourceContext.GetWriter(addressType) == null)
+                addressType = CacheAddressType.Data;
 
             int dataOffset = 0; // offset in the data stream to the start of the data
             uint blockOffset = (uint)writer.BaseStream.Position + 0xC; // offset to the address pointing to the above relative to the current block.
@@ -154,13 +159,26 @@ namespace TagTool.Serialization
             var elementType = listType.GenericTypeArguments[0];
 
             CacheAddressType addressType = list.AddressType;
+            if (addressType == CacheAddressType.Memory)
+                addressType = CacheAddressType.Data;
+            if (resourceContext.GetWriter(addressType) == null)
+                addressType = CacheAddressType.Data;
 
             // Serialize each value in the list to a data block
             var resourceBlock2 = (ResourceDefinitionSerializationContext.ResourceDefinitionDataBlock)resourceContext.CreateBlock();
+            resourceBlock2.Writer.Format = Format;
             resourceBlock2.BlockType = addressType;
             var addressTypeStream = (MemoryStream)resourceContext.GetWriter(addressType).BaseStream;
 
             SerializeTagBlockCore(resourceContext, tagStream, resourceBlock2, elementType, list);
+
+            // Control fixups and interop locations only apply to the Definition (control) buffer.
+            if ((resourceBlock2.FixupLocations.Count > 0 || resourceBlock2.InteropLocations.Count > 0) && addressType != CacheAddressType.Definition)
+            {
+                addressType = CacheAddressType.Definition;
+                resourceBlock2.BlockType = addressType;
+                addressTypeStream = (MemoryStream)resourceContext.GetWriter(addressType).BaseStream;
+            }
 
             // Ensure the block is aligned correctly
             var align = 0x10;
@@ -218,10 +236,15 @@ namespace TagTool.Serialization
             }
 
             var addressType = val.AddressType;
+            if (addressType == CacheAddressType.Memory)
+                addressType = CacheAddressType.Definition;
+            if (resourceContext.GetWriter(addressType) == null)
+                addressType = CacheAddressType.Definition;
             var nextStream = (MemoryStream)resourceContext.GetWriter(addressType).BaseStream;
             var genericType = valueType.GenericTypeArguments[0];
             // Serialize the value to a temporary block
             var resourceBlock2 = (ResourceDefinitionSerializationContext.ResourceDefinitionDataBlock)context.CreateBlock();
+            resourceBlock2.Writer.Format = Format;
             resourceBlock2.BlockType = addressType;
             SerializeValue(context, tagStream, resourceBlock2, val.Definition, null, genericType);
 
@@ -232,12 +255,16 @@ namespace TagTool.Serialization
 
             // find where in the stream the d3dstructure pointer will be written
             var blockOffset = (int)writer.BaseStream.Position;
-            var address = new CacheAddress(addressType, blockOffset);
+            var interopAddress = new CacheAddress(resourceBlock.BlockType, blockOffset);
 
 
             int structureTypeIndex;
 
-            if (genericType == typeof(BitmapDefinition))
+            if (resourceContext.InteropTypeIndexResolver != null)
+            {
+                structureTypeIndex = resourceContext.InteropTypeIndexResolver(genericType);
+            }
+            else if (genericType == typeof(BitmapDefinition))
                 structureTypeIndex = 2;
             else if (genericType == typeof(BitmapInterleavedDefinition))
                 structureTypeIndex = 3;
@@ -246,12 +273,12 @@ namespace TagTool.Serialization
             else if (genericType == typeof(IndexBufferDefinition))
                 structureTypeIndex = 1;
             else
-                throw new Exception();
+                throw new Exception($"Unsupported D3DStructure interop type: {genericType.FullName}");
 
             var interopLocation = new ResourceInteropLocation
             {
                 ResourceStructureTypeIndex = structureTypeIndex,
-                Address = address
+                Address = interopAddress
             };
 
             var fixupLocation = new ResourceFixupLocation
@@ -265,11 +292,17 @@ namespace TagTool.Serialization
                 fixup.BlockOffset += (uint)offset;
                 resourceContext.FixupLocations.Add(fixup);
             }
+
+            foreach (var location in resourceBlock2.InteropLocations)
+            {
+                location.Address = new CacheAddress(location.Address.Type, location.Address.Offset + offset);
+                resourceContext.InteropLocations.Add(location);
+            }
                 
             resourceBlock.FixupLocations.Add(fixupLocation);
             resourceBlock.InteropLocations.Add(interopLocation);
 
-            writer.Write(address.Value);
+            writer.Write(fixupLocation.Address.Value);
             writer.Write(0);
             writer.Write(0);
         }

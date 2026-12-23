@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using TagTool.Cache;
 using TagTool.Common;
@@ -11,9 +11,9 @@ namespace TagTool.Commands.Tags
 {
     public class CreateTagCommand : Command
     {
-        public GameCacheHaloOnlineBase Cache { get; }
+        public GameCache Cache { get; }
 
-        public CreateTagCommand(GameCacheHaloOnlineBase cache)
+        public CreateTagCommand(GameCache cache)
             : base(true,
 
                   "CreateTag",
@@ -109,20 +109,31 @@ namespace TagTool.Commands.Tags
                         tagIndex = instance.Index;
                     }
 
-                    while (tagIndex >= Cache.TagCache.Count)
-                        Cache.TagCache.AllocateTag(new TagGroupGen3());
-
-                    if (tagIndex < Cache.TagCache.Count)
+                    if (Cache is GameCacheHaloOnlineBase hoCache)
                     {
-                        if (Cache.TagCacheGenHO.Tags[tagIndex] != null)
-                        {
-                            var oldInstance = Cache.TagCacheGenHO.Tags[tagIndex];
-                            Cache.TagCacheGenHO.Tags[tagIndex] = null;
-                            Cache.TagCacheGenHO.SetTagDataRaw(stream, oldInstance, new byte[] { });
-                        }
+                        while (tagIndex >= hoCache.TagCache.Count)
+                            hoCache.TagCache.AllocateTag(new TagGroupGen3());
 
-                        instance = Cache.TagCache.CreateCachedTag(tagIndex, tagGroup);
-                        Cache.TagCacheGenHO.Tags[tagIndex] = (CachedTagHaloOnline)instance;
+                        if (tagIndex < hoCache.TagCache.Count)
+                        {
+                            if (hoCache.TagCacheGenHO.Tags[tagIndex] != null)
+                            {
+                                var oldInstance = hoCache.TagCacheGenHO.Tags[tagIndex];
+                                hoCache.TagCacheGenHO.Tags[tagIndex] = null;
+                                hoCache.TagCacheGenHO.SetTagDataRaw(stream, oldInstance, new byte[] { });
+                            }
+
+                            instance = hoCache.TagCache.CreateCachedTag(tagIndex, tagGroup);
+                            hoCache.TagCacheGenHO.Tags[tagIndex] = (CachedTagHaloOnline)instance;
+                        }
+                    }
+                    else if (Cache is GameCacheGen3 gen3Cache)
+                    {
+                        instance = gen3Cache.TagCacheGen3.AllocateTagAt(tagIndex, tagGroup);
+                    }
+                    else
+                    {
+                        return new TagToolError(CommandError.CacheUnsupported);
                     }
                 }
 
@@ -135,8 +146,12 @@ namespace TagTool.Commands.Tags
                 else
                     instance.Name = $"0x{instance.Index:X4}";
 
-                Cache.SaveTagNames();
                 Cache.Serialize(stream, instance, Activator.CreateInstance(Cache.TagCache.TagDefinitions.GetTagDefinitionType(groupTag)));
+
+                if (Cache is GameCacheHaloOnlineBase hoCacheSave)
+                    hoCacheSave.SaveTagNames();
+                else if (Cache is GameCacheGen3 gen3CacheSave)
+                    gen3CacheSave.SaveStringSection(stream);
             }
 
             Console.WriteLine($"[Index: 0x{instance.Index:X4}] {instance}");

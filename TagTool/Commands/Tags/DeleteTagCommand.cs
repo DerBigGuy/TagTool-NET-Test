@@ -1,7 +1,8 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using TagTool.Cache;
 using TagTool.Commands.Common;
+using TagTool.Cache.Gen3;
 using TagTool.Cache.HaloOnline;
 using System.Linq;
 using System.IO;
@@ -68,6 +69,12 @@ namespace TagTool.Commands.Tags
                     cacheHaloOnline.TagCacheGenHO.SetTagDataRaw(stream, tagHaloOnline, blankheader);
                 }
 
+                else if (Cache is GameCacheGen3 gen3Cache && gen3Cache.IsWritable)
+                {
+                    var tagGen3 = (CachedTagGen3)tag;
+                    gen3Cache.TagCacheGen3.NullTag(stream, gen3Cache, tagGen3);
+                    gen3Cache.SaveStringSection(stream);
+                }
                 else
                 {
                     return new TagToolError(CommandError.CacheUnsupported);

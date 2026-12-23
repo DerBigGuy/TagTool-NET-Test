@@ -1,4 +1,4 @@
-﻿using TagTool.Cache;
+using TagTool.Cache;
 using TagTool.Commands.Editing;
 using TagTool.Commands.Common;
 using TagTool.Commands.Definitions;
@@ -177,6 +177,14 @@ namespace TagTool.Commands.Tags
                 context.AddCommand(new EditModMetadataCommand(contextStack, modCache));
             }
 
+            if (cache is GameCacheGen3 gen3Cache && gen3Cache.IsWritable)
+            {
+                context.AddCommand(new SaveTagNamesCommand(gen3Cache));
+                context.AddCommand(new CreateTagCommand(gen3Cache));
+                context.AddCommand(new ReplaceTagCommand(gen3Cache));
+                context.AddCommand(new GetTagInfoCommand(gen3Cache));
+            }
+
             if(cache is GameCacheMonolithic)
             {
                 context.AddCommand(new ExtractTagCommand(cache));
@@ -184,6 +192,8 @@ namespace TagTool.Commands.Tags
             }
 
             // porting related
+            context.AddCommand(new SetCacheCommand());
+            context.AddCommand(new ConvertMccMapCommand(cache));
             context.AddCommand(new UseXSDCommand());
             context.AddCommand(new UseShaderCacheCommand());
             context.AddCommand(new OpenCacheFileCommand(contextStack, cache));

@@ -1,7 +1,8 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using TagTool.Cache;
 using TagTool.Commands.Common;
@@ -58,6 +59,32 @@ namespace TagTool.Commands
             // if the first argument is a c# script, execute it and exit
             if (args.Length > 0 && args[0].Trim('\"').EndsWith(".cs"))
                 return ExecuteCSharpScript(args, contextStack);
+
+            // Direct CLI support: TagTool.exe SetCache [<mapsDir> | --clear]
+            if (args.Length > 0 && args[0].Equals("SetCache", StringComparison.OrdinalIgnoreCase))
+            {
+                var cmd = new TagTool.Commands.Porting.SetCacheCommand();
+                var result = cmd.Execute(args[1..].ToList());
+                if (result is TagToolError err)
+                {
+                    Log.Error(err.Message);
+                    return -1;
+                }
+                return 0;
+            }
+
+            // Direct CLI support: TagTool.exe ConvertMccMap <mcc.map> [outputDir] [options]
+            if (args.Length > 0 && args[0].Equals("ConvertMccMap", StringComparison.OrdinalIgnoreCase))
+            {
+                var cmd = new TagTool.Commands.Porting.ConvertMccMapCommand(null);
+                var result = cmd.Execute(args[1..].ToList());
+                if (result is TagToolError err)
+                {
+                    Log.Error(err.Message);
+                    return -1;
+                }
+                return 0;
+            }
 
             // If there are extra arguments, use them to automatically execute a command
             string autoexecCommand = null;
@@ -135,19 +162,37 @@ namespace TagTool.Commands
         {
             while (true)
             {
-                Console.WriteLine("\nEnter the path to a Halo cache file (.map/.dat):");
+                Console.WriteLine("\nEnter the path to a Halo cache file (.map/.dat), or run SetCache <mapsDir> / ConvertMccMap <mcc.map> [--install]:");
                 Console.Write("> ");
 
                 string cacheFilePath = Console.ReadLine();
                 if (string.IsNullOrWhiteSpace(cacheFilePath))
                     continue;
 
-                switch (cacheFilePath.ToLower())
+                switch (cacheFilePath.Trim().ToLower())
                 {
                     case "exit":
                     case "quit":
                         Environment.Exit(0);
                         break;
+                }
+
+                var parsed = ArgumentParser.ParseCommand(cacheFilePath, out _);
+                if (parsed.Count > 0 && parsed[0].Equals("SetCache", StringComparison.OrdinalIgnoreCase))
+                {
+                    var cmd = new TagTool.Commands.Porting.SetCacheCommand();
+                    var result = cmd.Execute(parsed.Skip(1).ToList());
+                    if (result is TagToolError err)
+                        Log.Error(err.Message);
+                    continue;
+                }
+                if (parsed.Count > 0 && parsed[0].Equals("ConvertMccMap", StringComparison.OrdinalIgnoreCase))
+                {
+                    var cmd = new TagTool.Commands.Porting.ConvertMccMapCommand(null);
+                    var result = cmd.Execute(parsed.Skip(1).ToList());
+                    if (result is TagToolError err)
+                        Log.Error(err.Message);
+                    continue;
                 }
 
                 cacheFilePath = ResolveCacheFilePath(cacheFilePath);

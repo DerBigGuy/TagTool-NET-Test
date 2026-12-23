@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using TagTool.Common;
 using TagTool.IO;
 using TagTool.BlamFile;
@@ -136,7 +136,16 @@ namespace TagTool.Cache.Gen3
 
         public override StringId AddString(string newString)
         {
-            throw new NotImplementedException();
+            if (newString == null)
+                return StringId.Invalid;
+
+            var existing = GetStringId(newString);
+            if (existing != StringId.Invalid)
+                return existing;
+
+            var strIndex = Count;
+            Add(newString);
+            return GetStringId(strIndex);
         }
     }
 }

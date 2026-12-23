@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using System.IO;
 using TagTool.Cache;
 using TagTool.Cache.Utils;
@@ -8,9 +8,9 @@ namespace TagTool.Commands.Tags
 {
     public class ReplaceTagCommand : Command
     {
-        private readonly GameCacheHaloOnlineBase Cache;
+        private readonly GameCache Cache;
 
-        public ReplaceTagCommand(GameCacheHaloOnlineBase cache)
+        public ReplaceTagCommand(GameCache cache)
             : base(true,
 
                 "ReplaceTag",

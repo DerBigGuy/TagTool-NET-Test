@@ -1,4 +1,4 @@
-﻿using TagTool.Common;
+using TagTool.Common;
 using TagTool.Tags;
 
 namespace TagTool.Cache.Gen3.Headers
@@ -134,7 +134,24 @@ namespace TagTool.Cache.Gen3.Headers
         public override int GetDebugTagNameDataSize() => DebugTagNameDataSize;
         public override uint GetDebugTagNameIndexOffset() => DebugTagNameIndexOffset;
         public override uint GetTagsOffset() => TagsOffset;
+        public override uint GetTotalTagsSize() => TotalTagsSize;
+        public override CacheFilePartition[] GetPartitions() => Partitions;
         public override bool GetCompression() => Uncompressed;
         public override CacheFileSectionTable GetSectionTable() => SectionTable;
+
+        public override void SetSize(uint size) => Size = size;
+        public override void SetTagsHeaderWhenLoaded(ulong address) => TagsHeaderWhenLoaded = new PlatformUnsignedValue(address);
+        public override void SetExpectedBaseAddress(ulong address) => ExpectedBaseAddress = new PlatformUnsignedValue(address);
+        public override void SetTagsOffset(uint offset) => TagsOffset = offset;
+        public override void SetTotalTagsSize(uint size) => TotalTagsSize = size;
+        public override void SetStringIdCount(int count) => StringIdCount = count;
+        public override void SetStringIdDataCount(int count) => StringIdDataCount = count;
+        public override void SetStringIdIndexOffset(uint offset) => StringIdIndexOffset = offset;
+        public override void SetStringIdDataOffset(uint offset) => StringIdDataOffset = offset;
+        public override void SetDebugTagNameCount(int count) => DebugTagNameCount = count;
+        public override void SetDebugTagNameDataOffset(uint offset) => DebugTagNameDataOffset = offset;
+        public override void SetDebugTagNameDataSize(int size) => DebugTagNameDataSize = size;
+        public override void SetDebugTagNameIndexOffset(uint offset) => DebugTagNameIndexOffset = offset;
+        public override void SetRealtimeChecksum(uint checksum) => RealtimeChecksum = checksum;
     }
 }

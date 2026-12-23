@@ -1,4 +1,4 @@
-﻿using TagTool.Tags;
+using TagTool.Tags;
 
 namespace TagTool.Cache.Gen3
 {
@@ -7,6 +7,12 @@ namespace TagTool.Cache.Gen3
         public uint Offset;
         public int GroupIndex;
         public int Size;
+
+        /// <summary>
+        /// Tracks the file offset and capacity of a tag blob written in this session so repeated saves can overwrite in-place when they fit.
+        /// </summary>
+        internal uint AllocatedFileOffset;
+        internal int AllocatedSize;
 
         public override uint DefinitionOffset => Offset;
 

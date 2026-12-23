@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using TagTool.Cache.Resources;
 using TagTool.Common;
@@ -164,7 +164,7 @@ namespace TagTool.Cache.HaloOnline
             }
         }
 
-        public void ReplaceResource(TagResourceReference resource, object resourceDefinition)
+        public override void ReplaceResource(TagResourceReference resource, object resourceDefinition)
         {
             ReplaceResource(resource.HaloOnlinePageableResource, resourceDefinition);
         }

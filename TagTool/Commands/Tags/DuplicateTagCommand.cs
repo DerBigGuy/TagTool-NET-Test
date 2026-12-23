@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 
 using TagTool.Cache;
@@ -66,10 +66,13 @@ namespace TagTool.Commands.Tags
                 var originalDefinition = Cache.Deserialize(stream, originalTag);
                 Cache.Serialize(stream, newTag, originalDefinition);
 
-                if (Cache is GameCacheHaloOnlineBase)
+                if (Cache is GameCacheHaloOnlineBase hoCache)
                 {
-                    var hoCache = Cache as GameCacheHaloOnlineBase;
                     hoCache.SaveTagNames();
+                }
+                else if (Cache is GameCacheGen3 gen3Cache && gen3Cache.IsWritable)
+                {
+                    gen3Cache.SaveStringSection(stream);
                 }
             }
 

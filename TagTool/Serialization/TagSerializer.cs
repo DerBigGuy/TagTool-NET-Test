@@ -328,9 +328,9 @@ namespace TagTool.Serialization
             else if (valueType == typeof(DatumHandle))
                 block.Writer.Write(((DatumHandle)value).Value);
             else if (valueType == typeof(VertexShaderReference))
-                block.Writer.Write(0); // TODO: fix  (not used in halo online)
+                SerializeVertexShaderReference(context, tagStream, block, (VertexShaderReference)value);
             else if (valueType == typeof(PixelShaderReference))
-                block.Writer.Write(0); // TODO: fix  (not used in halo online)
+                SerializePixelShaderReference(context, tagStream, block, (PixelShaderReference)value);
             else if (valueType.IsArray)
                 SerializeInlineArray(context, tagStream, block, (Array)value, valueInfo, valueType);
             else if (valueType.IsGenericType && valueType.GetGenericTypeDefinition() == typeof(List<>))
@@ -499,7 +499,12 @@ namespace TagTool.Serialization
                 block.Writer.Write(0);
             }
 
-            block.Writer.Write((referencedTag != null) ? referencedTag.Index : -1);
+            if (referencedTag == null)
+                block.Writer.Write(-1);
+            else if (CacheVersionDetection.IsInGen(CacheGeneration.HaloOnline, Version))
+                block.Writer.Write(referencedTag.Index);
+            else
+                block.Writer.Write(referencedTag.ID != 0 ? referencedTag.ID : (uint)referencedTag.Index);
         }
 
         private static void CheckTagReference(CachedTag referencedTag, TagFieldAttribute valueInfo)
@@ -636,6 +641,7 @@ namespace TagTool.Serialization
 
             // Serialize each value in the list to a data block
             var tagBlock = context.CreateBlock();
+            tagBlock.Writer.Format = Format;
             SerializeTagBlockCore(context, tagStream, tagBlock, elementType, list);
 
             // Ensure the block is aligned correctly
@@ -674,6 +680,7 @@ namespace TagTool.Serialization
 
             // Serialize each value in the list to a data block
             var tagBlock = context.CreateBlock();
+            tagBlock.Writer.Format = Format;
             SerializeTagBlockCore(context, tagStream, tagBlock, elementType, list);
 
             // Ensure the block is aligned correctly
@@ -700,7 +707,10 @@ namespace TagTool.Serialization
             {
                 var info = StructCache.GetTagStructureInfo(elementType);
                 foreach (var val in list)
-                   SerializeStruct(context, tagStream, tagBlock, info, val ?? info.CreateInstance());
+                {
+                    var item = tagBlock.PreSerialize(null, val ?? info.CreateInstance());
+                    SerializeStruct(context, tagStream, tagBlock, info, item);
+                }
             }
             else
             {
@@ -721,6 +731,7 @@ namespace TagTool.Serialization
 
             // Serialize the value to a temporary block
             var valueBlock = context.CreateBlock();
+            valueBlock.Writer.Format = Format;
             SerializeValue(context, tagStream, valueBlock, val, null, valueType);
 
             // Finalize the block and write the pointer
@@ -741,6 +752,7 @@ namespace TagTool.Serialization
 
             // Serialize the value to a temporary block
             var valueBlock = context.CreateBlock();
+            valueBlock.Writer.Format = Format;
             SerializeValue(context, tagStream, valueBlock, val, null, valueType);
 
             // Finalize the block and write the pointer
@@ -781,6 +793,92 @@ namespace TagTool.Serialization
                     writer.Write(value.Get64BitValue());
                     break;
             }
+        }
+
+        private void SerializePixelShaderReference(ISerializationContext context, MemoryStream tagStream, IDataBlock block, PixelShaderReference shaderRef)
+        {
+            if (shaderRef == null || shaderRef.Header == null || CacheVersionDetection.IsInGen(CacheGeneration.HaloOnline, Version))
+            {
+                block.Writer.Write(0);
+                return;
+            }
+
+            uint shaderDataOffset = 0;
+            bool hasShaderData = (shaderRef.ConstantData != null && shaderRef.ConstantData.Length > 0)
+                || (shaderRef.ShaderData != null && shaderRef.ShaderData.Length > 0);
+
+            if (hasShaderData)
+            {
+                StreamUtil.Align(tagStream, 0x100);
+                shaderDataOffset = (uint)tagStream.Position;
+                if (shaderRef.ConstantData != null && shaderRef.ConstantData.Length > 0)
+                    tagStream.Write(shaderRef.ConstantData, 0, shaderRef.ConstantData.Length);
+                if (shaderRef.ShaderData != null && shaderRef.ShaderData.Length > 0)
+                    tagStream.Write(shaderRef.ShaderData, 0, shaderRef.ShaderData.Length);
+                StreamUtil.Align(tagStream, DefaultBlockAlign);
+            }
+
+            var headerBlock = context.CreateBlock();
+            headerBlock.Writer.Format = Format;
+            var headerInfo = StructCache.GetTagStructureInfo(typeof(PixelShaderHeader));
+            SerializeStruct(context, tagStream, headerBlock, headerInfo, shaderRef.Header);
+
+            if (hasShaderData)
+            {
+                long savedPos = headerBlock.Stream.Position;
+                headerBlock.Stream.Position = 0x10;
+                headerBlock.WritePointer(shaderDataOffset, typeof(byte[]));
+                headerBlock.Stream.Position = savedPos;
+            }
+
+            if (shaderRef.DebugData != null && shaderRef.DebugData.Length > 0)
+                headerBlock.Writer.Write(shaderRef.DebugData);
+
+            uint headerOffset = headerBlock.Finalize(tagStream);
+            block.WritePointer(headerOffset, typeof(PixelShaderReference));
+        }
+
+        private void SerializeVertexShaderReference(ISerializationContext context, MemoryStream tagStream, IDataBlock block, VertexShaderReference shaderRef)
+        {
+            if (shaderRef == null || shaderRef.Header == null || CacheVersionDetection.IsInGen(CacheGeneration.HaloOnline, Version))
+            {
+                block.Writer.Write(0);
+                return;
+            }
+
+            uint shaderDataOffset = 0;
+            bool hasShaderData = (shaderRef.ConstantData != null && shaderRef.ConstantData.Length > 0)
+                || (shaderRef.ShaderData != null && shaderRef.ShaderData.Length > 0);
+
+            if (hasShaderData)
+            {
+                StreamUtil.Align(tagStream, 0x100);
+                shaderDataOffset = (uint)tagStream.Position;
+                if (shaderRef.ConstantData != null && shaderRef.ConstantData.Length > 0)
+                    tagStream.Write(shaderRef.ConstantData, 0, shaderRef.ConstantData.Length);
+                if (shaderRef.ShaderData != null && shaderRef.ShaderData.Length > 0)
+                    tagStream.Write(shaderRef.ShaderData, 0, shaderRef.ShaderData.Length);
+                StreamUtil.Align(tagStream, DefaultBlockAlign);
+            }
+
+            var headerBlock = context.CreateBlock();
+            headerBlock.Writer.Format = Format;
+            var headerInfo = StructCache.GetTagStructureInfo(typeof(VertexShaderHeader));
+            SerializeStruct(context, tagStream, headerBlock, headerInfo, shaderRef.Header);
+
+            if (hasShaderData)
+            {
+                long savedPos = headerBlock.Stream.Position;
+                headerBlock.Stream.Position = 0x10;
+                headerBlock.WritePointer(shaderDataOffset, typeof(byte[]));
+                headerBlock.Stream.Position = savedPos;
+            }
+
+            if (shaderRef.DebugData != null && shaderRef.DebugData.Length > 0)
+                headerBlock.Writer.Write(shaderRef.DebugData);
+
+            uint headerOffset = headerBlock.Finalize(tagStream);
+            block.WritePointer(headerOffset, typeof(VertexShaderReference));
         }
 
         private void SerializeColor(IDataBlock block, RealRgbColor color)

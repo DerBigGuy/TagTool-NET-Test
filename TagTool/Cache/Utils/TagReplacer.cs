@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections;
 using System.IO;
 using System.Linq;
@@ -14,35 +14,65 @@ namespace TagTool.Cache.Utils
         /// <summary>
         /// Replaces all references to <paramref name="tag"/> with <paramref name="replacementTag"/>
         /// </summary>
-        public static void ReplaceTag(GameCacheHaloOnlineBase cache, Stream cacheStream, CachedTag tag, CachedTag replacementTag)
+        public static void ReplaceTag(GameCache cache, Stream cacheStream, CachedTag tag, CachedTag replacementTag)
         {
-            CachedTag[] dependentTags = cache.TagCache
-                .NonNull()
-                .Cast<CachedTagHaloOnline>()
-                .Where(x => x.Dependencies.Contains(tag.Index))
-                .ToArray();
-
-            if (dependentTags.Length == 0)
+            if (cache is GameCacheHaloOnlineBase hoCache)
             {
-                Console.WriteLine($"No references to '{tag}' were found!");
-                return;
+                CachedTag[] dependentTags = hoCache.TagCache
+                    .NonNull()
+                    .Cast<CachedTagHaloOnline>()
+                    .Where(x => x.Dependencies.Contains(tag.Index))
+                    .ToArray();
+
+                if (dependentTags.Length == 0)
+                {
+                    Console.WriteLine($"No references to '{tag}' were found!");
+                    return;
+                }
+
+                for (int i = 0; i < dependentTags.Length; i++)
+                {
+                    CachedTag dependentTag = dependentTags[i];
+                    Console.WriteLine($"{dependentTag}");
+
+                    object definition = cache.Deserialize(cacheStream, dependentTag);
+                    bool changed = false;
+                    definition = ReplaceTagReferences(cache, definition, tag, replacementTag, ref changed);
+                    cache.Serialize(cacheStream, dependentTag, definition);
+
+                    if (i < dependentTags.Length - 1)
+                        Console.WriteLine();
+                }
             }
-
-            for (int i = 0; i < dependentTags.Length; i++)
+            else
             {
-                CachedTag dependentTag = dependentTags[i];
-                Console.WriteLine($"{dependentTag}");
+                bool anyReplaced = false;
+                foreach (var candidate in cache.TagCache.NonNull())
+                {
+                    if (candidate == null || candidate.Group.IsNull() || candidate.Group.Tag == "zone" || candidate.Group.Tag == "play")
+                        continue;
 
-                object definition = cache.Deserialize(cacheStream, dependentTag);
-                definition = ReplaceTagReferences(cache, definition, tag, replacementTag);
-                cache.Serialize(cacheStream, dependentTag, definition);
+                    var defType = cache.TagCache.TagDefinitions.GetTagDefinitionType(candidate.Group);
+                    if (defType == null)
+                        continue;
 
-                if (i < dependentTags.Length - 1)
-                    Console.WriteLine();
+                    object definition = cache.Deserialize(cacheStream, candidate);
+                    bool changed = false;
+                    definition = ReplaceTagReferences(cache, definition, tag, replacementTag, ref changed);
+                    if (changed)
+                    {
+                        Console.WriteLine($"{candidate}");
+                        cache.Serialize(cacheStream, candidate, definition);
+                        anyReplaced = true;
+                    }
+                }
+
+                if (!anyReplaced)
+                    Console.WriteLine($"No references to '{tag}' were found!");
             }
         }
 
-        private static object ReplaceTagReferences(GameCacheHaloOnlineBase cache, object data, CachedTag tag, CachedTag replacementTag, string path = "")
+        private static object ReplaceTagReferences(GameCache cache, object data, CachedTag tag, CachedTag replacementTag, ref bool changed, string path = "")
         {
             switch (data)
             {
@@ -53,13 +83,14 @@ namespace TagTool.Cache.Utils
                     if (tagRef == tag)
                     {
                         Console.WriteLine($"  {path} = {replacementTag?.ToString() ?? "null"}");
+                        changed = true;
                         return replacementTag;
                     }
                     break;
                 case IList collection:
                     for (int i = 0; i < collection.Count; i++)
                     {
-                        collection[i] = ReplaceTagReferences(cache, collection[i], tag, replacementTag, $"{path}[{i}]");
+                        collection[i] = ReplaceTagReferences(cache, collection[i], tag, replacementTag, ref changed, $"{path}[{i}]");
                     }
                     break;
                 case TagStructure tagStruct:
@@ -68,12 +99,12 @@ namespace TagTool.Cache.Utils
                         {
                             string fieldPath = path == "" ? field.Name : $"{path}.{field.Name}";
                             object fieldValue = field.GetValue(tagStruct);
-                            fieldValue = ReplaceTagReferences(cache, fieldValue, tag, replacementTag, fieldPath);
+                            fieldValue = ReplaceTagReferences(cache, fieldValue, tag, replacementTag, ref changed, fieldPath);
                             field.SetValue(tagStruct, fieldValue);
                         }
 
                         if (tagStruct is Scenario scenario)
-                            data = ReplaceScriptTagReferences(scenario, tag, replacementTag);
+                            data = ReplaceScriptTagReferences(scenario, tag, replacementTag, ref changed);
                     }
                     break;
 
@@ -81,7 +112,7 @@ namespace TagTool.Cache.Utils
             return data;
         }
 
-        private static Scenario ReplaceScriptTagReferences(Scenario scenario, CachedTag tag, CachedTag replacementTag)
+        private static Scenario ReplaceScriptTagReferences(Scenario scenario, CachedTag tag, CachedTag replacementTag, ref bool changed)
         {
             foreach (HsSyntaxNode node in scenario.ScriptExpressions)
             {
@@ -95,6 +126,7 @@ namespace TagTool.Cache.Utils
                         int exprIndex = scenario.ScriptExpressions.IndexOf(node);
                         Console.WriteLine($"  ScriptExpressions[{exprIndex}].Data = {replacementTag?.ToString() ?? "null"}");
                         node.Data = BitConverter.GetBytes(replacementTag?.Index ?? -1);
+                        changed = true;
                     }
                 }
             }

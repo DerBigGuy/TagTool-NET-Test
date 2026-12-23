@@ -21,9 +21,11 @@ namespace TagTool.Serialization
         public EndianWriter DefinitionWriter { get;  }
 
         public CacheAddressType InitialAddressType { get; }
+        public EndianFormat Format { get; }
         public CacheAddress MainStructOffset;
         public List<ResourceFixupLocation> FixupLocations = new List<ResourceFixupLocation>();
         public List<ResourceInteropLocation> InteropLocations = new List<ResourceInteropLocation>();
+        public Func<Type, int> InteropTypeIndexResolver { get; set; }
 
         public ResourceDefinitionSerializationContext(EndianReader dataReader, EndianWriter dataWriter, EndianReader secondaryDataReader,  EndianWriter secondaryDataWriter, EndianReader definitionReader, EndianWriter definitionWriter, CacheAddressType initialAddressType)
         {
@@ -34,6 +36,7 @@ namespace TagTool.Serialization
             SecondaryDataReader = secondaryDataReader;
             SecondaryDataWriter = secondaryDataWriter;
             InitialAddressType = initialAddressType;
+            Format = definitionWriter?.Format ?? dataWriter?.Format ?? definitionReader?.Format ?? dataReader?.Format ?? EndianFormat.LittleEndian;
         }
 
         public ResourceDefinitionSerializationContext(EndianReader dataReader, EndianReader definitionReader, CacheAddressType initialAddressType) :
@@ -111,7 +114,7 @@ namespace TagTool.Serialization
 
         public IDataBlock CreateBlock()
         {
-            return new ResourceDefinitionDataBlock();
+            return new ResourceDefinitionDataBlock(Format);
         }
 
         public IDataBlock CreateBlockForResource(EndianWriter writer)
@@ -155,10 +158,10 @@ namespace TagTool.Serialization
             public List<ResourceInteropLocation> InteropLocations = new List<ResourceInteropLocation>();
             public CacheAddressType BlockType;
 
-            public ResourceDefinitionDataBlock()
+            public ResourceDefinitionDataBlock(EndianFormat format = EndianFormat.LittleEndian)
             {
                 Stream = new MemoryStream();
-                Writer = new EndianWriter(Stream);
+                Writer = new EndianWriter(Stream, format);
             }
 
             public ResourceDefinitionDataBlock(EndianWriter writer)

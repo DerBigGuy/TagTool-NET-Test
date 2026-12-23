@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -266,7 +266,7 @@ namespace TagTool.Commands.Bitmaps
 
                     baseBitmap.UpdateFormat(dstFmt);
 
-                    var resource = BitmapUtils.CreateBitmapTextureInteropResource(baseBitmap);
+                    var resource = BitmapInjector.CreateBitmapResourceFromBaseBitmap(Cache, baseBitmap);
                     var reference = Cache.ResourceCache.CreateBitmapResource(resource);
                     Bitmap.HardwareTextures[imageIndex] = reference;
 

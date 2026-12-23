@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using TagTool.Cache.HaloOnline.Headers;
 using TagTool.Cache.Gen1.Headers;
 using TagTool.Cache.Gen2.Headers;
@@ -186,7 +186,9 @@ namespace TagTool.Cache
         public virtual uint GetDebugTagNameIndexOffset() => 0;
 
         public virtual uint GetTagsOffset() => 0;
+        public virtual uint GetTotalTagsSize() => 0;
         public virtual uint GetTagsVirtualBase() => 0;
+        public virtual CacheFilePartition[] GetPartitions() => null;
 
         public virtual bool GetCompression() => false;
         public virtual int GetCompressedDataChunkSize() => -1;
@@ -202,5 +204,19 @@ namespace TagTool.Cache
 
         public virtual void SetScenarioIndex(int index) { return; }
         public virtual void SetScenarioType(ScenarioType scenarioType) { return; }
+        public virtual void SetSize(uint size) { return; }
+        public virtual void SetTagsHeaderWhenLoaded(ulong address) { return; }
+        public virtual void SetExpectedBaseAddress(ulong address) { return; }
+        public virtual void SetTagsOffset(uint offset) { return; }
+        public virtual void SetTotalTagsSize(uint size) { return; }
+        public virtual void SetStringIdCount(int count) { return; }
+        public virtual void SetStringIdDataCount(int count) { return; }
+        public virtual void SetStringIdIndexOffset(uint offset) { return; }
+        public virtual void SetStringIdDataOffset(uint offset) { return; }
+        public virtual void SetDebugTagNameCount(int count) { return; }
+        public virtual void SetDebugTagNameDataOffset(uint offset) { return; }
+        public virtual void SetDebugTagNameDataSize(int size) { return; }
+        public virtual void SetDebugTagNameIndexOffset(uint offset) { return; }
+        public virtual void SetRealtimeChecksum(uint checksum) { return; }
     }
 }

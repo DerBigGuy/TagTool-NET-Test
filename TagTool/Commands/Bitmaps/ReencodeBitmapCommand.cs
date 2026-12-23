@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -54,10 +54,9 @@ namespace TagTool.Commands.Bitmaps
 
             // write to new resource
 
-            BitmapTextureInteropResource newResourceDefinition = BitmapUtils.CreateBitmapTextureInteropResource(resultBitmap);
+            BitmapTextureInteropResource newResourceDefinition = BitmapInjector.CreateBitmapResourceFromBaseBitmap(Cache, resultBitmap);
             var resourceRef = Bitmap.HardwareTextures[imageIndex];
-            var hoCache = (GameCacheHaloOnlineBase)Cache;
-            hoCache.ResourceCaches.ReplaceResource(resourceRef.HaloOnlinePageableResource, newResourceDefinition);
+            Cache.ResourceCache.ReplaceResource(resourceRef, newResourceDefinition);
             return true;
         }
 

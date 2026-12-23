@@ -1,4 +1,4 @@
-﻿using TagTool.Cache;
+using TagTool.Cache;
 using TagTool.Commands.Common;
 using System.Collections.Generic;
 
@@ -6,17 +6,17 @@ namespace TagTool.Commands.Tags
 {
     class SaveTagNamesCommand : Command
     {
-        public GameCacheHaloOnlineBase Cache { get; }
+        public GameCache Cache { get; }
 
-        public SaveTagNamesCommand(GameCacheHaloOnlineBase cache) :
+        public SaveTagNamesCommand(GameCache cache) :
             base(true,
 
                 "SaveTagNames",
-                "Saves the current tag names to the specified csv file.",
+                "Saves the current tag names to the cache or specified csv file.",
 
                 "SaveTagNames [csv path]",
 
-                "Saves the current tag names to the specified csv file.")
+                "Saves the current tag names to the cache or specified csv file.")
         {
             Cache = cache;
         }
@@ -26,7 +26,13 @@ namespace TagTool.Commands.Tags
             if (args.Count > 1)
                 return new TagToolError(CommandError.ArgCount);
 
-            Cache.SaveTagNames(args.Count == 1 ? args[0] : null);
+            string path = args.Count == 1 ? args[0] : null;
+            if (Cache is GameCacheHaloOnlineBase hoCache)
+                hoCache.SaveTagNames(path);
+            else if (Cache is GameCacheGen3 gen3Cache)
+                gen3Cache.SaveTagNames(path);
+            else
+                return new TagToolError(CommandError.CacheUnsupported);
 
             return true;
         }
