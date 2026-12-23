@@ -1,6 +1,6 @@
 # TagTool (Halo 3 Reloaded / Xbox 360 Gen3 Fork)
 
-> **Forked from [MtnDewIt/TagTool-NET-Test](https://github.com/MtnDewIt/TagTool-NET-Test)**  
+> **Forked from [MtnDewIt/TagTool-NET-Test](https://github.com/MtnDewIt/TagTool-NET-Test)**, which builds on the original **[TheGuardians/TagTool](https://github.com/TheGuardians/TagTool)** ([GPL-3.0](https://github.com/TheGuardians/TagTool?tab=GPL-3.0-1-ov-file)).  
 > This fork extends upstream TagTool with native Xbox 360 Halo 3 (Gen3 v11) `.map` writing and automated Halo: MCC (H3EK) -> Halo 3 Reloaded map conversion (`ConvertMccMap` and `SetCache`).
 
 [![Upstream Build status](https://github.com/TheGuardians/TagTool/actions/workflows/build.yml/badge.svg)](https://github.com/TheGuardians/TagTool/actions)
@@ -49,7 +49,17 @@ dotnet build TagTool/TagTool.csproj -c Release
 
 ---
 
-## Credits
+## Credits & Upstream Projects
 
-- Upstream [MtnDewIt/TagTool-NET-Test](https://github.com/MtnDewIt/TagTool-NET-Test) and all [TheGuardians/TagTool](https://github.com/TheGuardians/TagTool) contributors.
+- **[TheGuardians/TagTool](https://github.com/TheGuardians/TagTool)** ([GPL-3.0 License](https://github.com/TheGuardians/TagTool?tab=GPL-3.0-1-ov-file)) — Original TagTool project and all upstream contributors who built the Halo cache, tag definition, and porting framework this tool is based on.
+- **[MtnDewIt/TagTool-NET-Test](https://github.com/MtnDewIt/TagTool-NET-Test)** — Direct upstream .NET fork from which this repository was forked.
+
+## Contributors (Halo 3 Reloaded Fork)
+
+- **[DerBigGuy](https://github.com/DerBigGuy)** — Fork maintainer, direction, in-game testing, and Halo 3 Reloaded integration.
+- **Antigravity (Google DeepMind)** — AI coding assistance (Xbox 360 Gen3 `.map` writer, `ConvertMccMap` / `SetCache`, H3EK shader/bitmap/script/audio porting, and bug fixes).
+
+## License & Disclaimer
+
+- Licensed under the **GNU General Public License v3.0 (GPL-3.0)** in accordance with upstream [TheGuardians/TagTool](https://github.com/TheGuardians/TagTool?tab=GPL-3.0-1-ov-file). See [LICENSE](LICENSE) for full terms.
 - No retail, MCC, or copyrighted Halo assets (`.map`, `.xex`, `.iso`, `.fsb`) are included in this repository or its releases.
