@@ -31,6 +31,7 @@ using TagTool.IO;
 using TagTool.Scripting;
 using TagTool.Serialization;
 using TagTool.Shaders;
+using TagTool.Shaders.ShaderFunctions;
 using TagTool.Tags;
 using TagTool.Tags.Definitions;
 using TagTool.Tags.Definitions.Common;
@@ -229,6 +230,9 @@ namespace TagTool.Commands.Porting
                     }
                     : new[]
                     {
+                        Path.Combine(discMapsDir, "chill.map"),
+                        Path.Combine(discMapsDir, "salvation.map"),
+                        Path.Combine(discMapsDir, "guardian.map"),
                         Path.Combine(halo3Dir, "dlc", "odst_mythic", "sandbox.map"),
                         Path.Combine(discMapsDir, "sandbox.map"),
                         Path.Combine(discMapsDir, "riverworld.map")
@@ -441,6 +445,34 @@ namespace TagTool.Commands.Porting
                     if (!destTagIndex.ContainsKey(key))
                         destTagIndex[key] = t;
                 }
+            }
+
+            // Detect stripped stub tags in the base retail 360 map (e.g. chill.map's unused icicle_06_inch.mode,
+            // shade.mode, flood_chips.pmdf, snow decals whose TagResource slot is Invalid/TypeIdx=-1) so we NEVER
+            // reuse a stripped stub and instead repair it in-place from a healthy retail 360 donor or MCC!
+            dest.ResourceCacheGen3.LoadResourceCache();
+            var destValidResTags = new HashSet<int>();
+            var destInitRg = dest.ResourceCacheGen3.ResourceGestalt;
+            var destInitRl = dest.ResourceCacheGen3.ResourceLayoutTable;
+            if (destInitRg != null && destInitRl != null)
+            {
+                foreach (var tr in destInitRg.TagResources)
+                {
+                    if (tr?.ParentTag == null || tr.ResourceTypeIndex < 0 ||
+                        tr.SegmentIndex < 0 || tr.SegmentIndex >= destInitRl.Sections.Count) continue;
+                    var sec = destInitRl.Sections[tr.SegmentIndex];
+                    if (sec.RequiredPageIndex >= 0 || sec.OptionalPageIndex >= 0)
+                        destValidResTags.Add(tr.ParentTag.Index);
+                }
+            }
+            var destStrippedStubs = new HashSet<int>();
+            foreach (var t in dest.TagCacheGen3.Instances)
+            {
+                if (t == null || t.GroupIndex < 0 || string.IsNullOrEmpty(t.Name)) continue;
+                string g = t.Group.Tag.ToString();
+                if (g != "mode" && g != "pmdf" && g != "jmad" && g != "bitm") continue;
+                if (!destValidResTags.Contains(t.Index))
+                    destStrippedStubs.Add(t.Index);
             }
 
             foreach (var dir in RetailDonorDirs)
@@ -674,6 +706,71 @@ namespace TagTool.Commands.Porting
                 return dst;
             }
 
+            byte[] ConvertBc5SnormToXbox360Dxn(byte[] src)
+            {
+                // Xbox 360 Xenos GPUTEXTUREFORMAT_DXN with GPUSIGN_BIAS (0x1A215571) stores X in bytes 0..7
+                // and Y in bytes 8..15 (same channel order as PC BC5_SNORM — do NOT swap X/Y like ATI2!).
+                // Flip only the sign bit (^ 0x80) on the two endpoints of each 8-byte BC4 block so signed
+                // [-128..127] converts to biased unsigned [0..255], matching Halo 3 Reloaded's k_transcode_bc5_bias.
+                var dst = new byte[src.Length];
+                Buffer.BlockCopy(src, 0, dst, 0, src.Length);
+                for (int i = 0; i + 15 < dst.Length; i += 16)
+                {
+                    dst[i + 0] ^= 0x80;
+                    dst[i + 1] ^= 0x80;
+                    dst[i + 8] ^= 0x80;
+                    dst[i + 9] ^= 0x80;
+                }
+                return dst;
+            }
+
+            byte[] ConvertBgraToY8(byte[] bgra, uint w, uint h)
+            {
+                // Lossless single-channel grayscale extraction for large linear height/parallax/mask maps
+                // (4x smaller than A8R8G8B8 with ZERO DXT block artifacts!).
+                int px = (int)(w * h);
+                var dst = new byte[px];
+                for (int i = 0; i < px && i * 4 + 2 < bgra.Length; i++)
+                    dst[i] = bgra[i * 4 + 2]; // R channel (identical to G/B for grayscale maps)
+                return dst;
+            }
+
+            // Pre-scan MCC map bitmaps to detect massive 2K/4K custom maps (e.g. >45 custom textures >1024px)
+            // so we preserve full 2048px resolution on primary diffuse/albedo/foliage textures while keeping
+            // total pinned RequiredPages comfortably within Halo 3's ~266 MB physical tag-resource pool
+            // (ensuring >= 80 MB remains for the LRUV OptionalPage cache so Mip 0 actually stays resident!).
+            int mccOversized2kCount = 0;
+            using (var probeStream = mcc.OpenCacheRead())
+            {
+                foreach (var t in mcc.TagCacheGen3.Instances)
+                {
+                    if (t == null || t.Group.Tag != "bitm") continue;
+                    string bk = $"{t.Name}.bitm";
+                    if (destTagIndex.ContainsKey(bk) || retailTagDonor.ContainsKey(bk)) continue;
+                    try
+                    {
+                        var probeB = mcc.Deserialize<Bitmap>(probeStream, t);
+                        if (probeB?.Images != null && probeB.Images.Count > 0 &&
+                            probeB.Images[0].Type == BitmapType.Texture2D &&
+                            Math.Max((int)probeB.Images[0].Width, (int)probeB.Images[0].Height) > 1024)
+                        {
+                            mccOversized2kCount++;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            bool heavy2kMap = mccOversized2kCount > 45;
+            bool ultraHeavy2kMap = mccOversized2kCount > 120;
+            long usedMccBitmReqBytes = 0;
+            // Reserve a generous LRUV OptionalPage pool (>= 55-80 MB) inside Halo 3's ~305 MB tag-resource
+            // physical memory budget so Mip 0 actually stays resident instead of thrashing to blurry Mip 1!
+            const long ultraHeavy2kDiffBudgetBytes = 70L * 1024 * 1024;
+            if (ultraHeavy2kMap)
+                Console.WriteLine($"  Detected ultra-heavy 2K+ custom map ({mccOversized2kCount} custom bitmaps >1024px): preserving hero foliage/weapon/character diffuse at 2048px, bulk diffuse/decals at 1024px, and aux maps at 512px so Mip 0 stays resident in Halo 3's LRUV cache.");
+            else if (heavy2kMap)
+                Console.WriteLine($"  Detected heavy 2K+ custom map ({mccOversized2kCount} custom bitmaps >1024px): keeping diffuse/foliage at up to 2048px and capping secondary aux maps at 1024px to protect LRUV Mip-0 pool.");
+
             byte[] CompressBgraToDxt5(byte[] bgra, uint w, uint h, bool forceOpaqueAlpha)
             {
                 const SquishLib.SquishFlags dxt5Flags =
@@ -749,13 +846,40 @@ namespace TagTool.Commands.Porting
                     }
                 }
 
-                // 1b. Cap oversized MCC 2D textures (>1024px) by skipping top mip levels (zero resampling cost)
-                //    so custom 2K/4K MCC textures stay well within Xbox 360 Halo 3's ~266 MB physical RAM ceiling.
+                // 1b. Preserve full native MCC resolution up to 2048px!
+                //    Only cap >2048px (4K) textures, OR on massive 2K-packed custom maps (>45 custom >1024px bitmaps)
+                //    cap secondary auxiliary maps (_bump/_zbump/_rough/_spec/_height/_parallax/_mask) at 1024px so
+                //    primary diffuse/albedo/foliage textures keep full 2048px sharpness AND RequiredPages stay well
+                //    below Halo 3's ~266 MB physical RAM ceiling (preventing LRUV Mip-0 cache starvation!).
                 //    IMPORTANT: Do NOT mutate img.Width/Height/MipmapCount/Format until AFTER extractor.ExtractSurface()
                 //    finishes, because BitmapExtractorGen3 reads mccBitm.Images[imageIndex] to compute MCC mip offsets!
+                bool isAuxMap = lowerName.EndsWith("_bump") || lowerName.EndsWith("_zbump") ||
+                                lowerName.EndsWith("_normal") || lowerName.EndsWith("_rough") ||
+                                lowerName.EndsWith("_spec") || lowerName.EndsWith("_height") ||
+                                lowerName.EndsWith("_parallax") || lowerName.EndsWith("_mask") ||
+                                lowerName.EndsWith("_illum") || lowerName.EndsWith("_detailbump") ||
+                                lowerName.EndsWith("_microbump") || lowerName.EndsWith("_blend") ||
+                                lowerName.Contains("\\blendmaps\\") || lowerName.Contains("_blend");
+                bool isHero2kDiffuse = !isAuxMap &&
+                                !lowerName.Contains("\\terrain\\") &&
+                                !lowerName.Contains("debris") &&
+                                (!lowerName.Contains("\\decal\\") || lowerName.Contains("new_leaves")) && (
+                                lowerName.Contains("foliage") || lowerName.Contains("vine") ||
+                                lowerName.Contains("leaf") || lowerName.Contains("leaves") ||
+                                lowerName.Contains("fig") || lowerName.Contains("atlas") ||
+                                lowerName.Contains("billboard") || lowerName.Contains("fern") ||
+                                lowerName.Contains("weapon") || lowerName.Contains("character") ||
+                                Math.Max(width, height) <= 1200u);
+                uint maxDimCap = 2048u;
+                if (ultraHeavy2kMap && isAuxMap)
+                    maxDimCap = 512u;
+                else if (heavy2kMap && isAuxMap)
+                    maxDimCap = 1024u;
+                else if (ultraHeavy2kMap && (!isHero2kDiffuse || usedMccBitmReqBytes >= ultraHeavy2kDiffBudgetBytes))
+                    maxDimCap = 1024u;
                 if (img.Type == BitmapType.Texture2D && !isLightmap && !isUiOrGradient)
                 {
-                    while (levels > 1 && Math.Max(width, height) > 1024u)
+                    while (levels > 1 && Math.Max(width, height) > maxDimCap)
                     {
                         startLevel++;
                         width = Math.Max(1u, width >> 1);
@@ -764,19 +888,31 @@ namespace TagTool.Commands.Porting
                     }
                 }
 
-                // 2. Compress large uncompressed MCC A8R8G8B8 / X8R8G8B8 2D world/weapon textures (>=256x256)
-                //    to DXT5 (4x smaller!) while keeping UI, gradients, and lightmaps untouched.
+                // 2. Preserve lossless A8R8G8B8 / X8R8G8B8 up to 512x512 (zero hyper-compression!).
+                //    For very large uncompressed textures (>=1024px):
+                //      - Grayscale linear height/parallax maps -> lossless single-channel Y8 (4x smaller, zero DXT artifacts!)
+                //      - Color diffuse maps -> high-quality DXT5 (4x smaller) to protect Halo 3's physical RAM pool.
                 BitmapFormat srcFormat = img.Format;
                 BitmapFormat outFormat = srcFormat;
                 bool compressToDxt5 = false;
+                bool convertToY8 = false;
                 bool forceOpaqueAlpha = false;
+                bool isHeightOrParallax = lowerName.EndsWith("_height") || lowerName.EndsWith("_parallax");
                 if (img.Type == BitmapType.Texture2D && !isLightmap && !isUiOrGradient &&
                     (srcFormat == BitmapFormat.A8R8G8B8 || srcFormat == BitmapFormat.X8R8G8B8) &&
-                    width >= 256u && height >= 256u && (width % 4u) == 0 && (height % 4u) == 0)
+                    Math.Max(width, height) >= 1024u)
                 {
-                    compressToDxt5 = true;
-                    forceOpaqueAlpha = (srcFormat == BitmapFormat.X8R8G8B8);
-                    outFormat = BitmapFormat.Dxt5;
+                    if (isHeightOrParallax && img.Curve == BitmapImageCurve.Linear)
+                    {
+                        convertToY8 = true;
+                        outFormat = BitmapFormat.Y8;
+                    }
+                    else if ((width % 4u) == 0 && (height % 4u) == 0)
+                    {
+                        compressToDxt5 = true;
+                        forceOpaqueAlpha = (srcFormat == BitmapFormat.X8R8G8B8);
+                        outFormat = BitmapFormat.Dxt5;
+                    }
                 }
 
                 var (d3dFormat, blockW, blockH, bpb, swapUnit) = GetXbox360D3DFormat(outFormat, img.Curve);
@@ -843,7 +979,13 @@ namespace TagTool.Commands.Porting
                 //    for standard 2D mipmapped textures >= 16 KB (matches retail Xbox 360 Halo 3 streaming and keeps
                 //    RequiredPages comfortably under Halo 3's ~266 MB physical RAM ceiling!).
                 //    Keep lightmaps contiguous in PrimaryResourceData so CPU lightmap sampling works directly.
-                bool splitHighRes = img.Type == BitmapType.Texture2D && !isLightmap && !isUiOrGradient &&
+                //    Also keep non-power-of-two hero foliage textures (e.g. Warlock 1080x1080 atlas_dif) contiguous:
+                //    their Mip 1 already uses NextPow2(1080)>>1 = 1024x1024 (1408 KB) in Primary, so keeping their
+                //    1296 KB Mip 0 contiguous guarantees razor-sharp foreground leaves even under heavy LRUV pressure!
+                bool isNonPow2Hero = isHero2kDiffuse &&
+                                     (((width & (width - 1u)) != 0u) || ((height & (height - 1u)) != 0u)) &&
+                                     baseSize <= 1600u * 1024u;
+                bool splitHighRes = img.Type == BitmapType.Texture2D && !isLightmap && !isUiOrGradient && !isNonPow2Hero &&
                                     levels >= 2 && packedLevel > 0 && baseSize >= 16384u && mipOffset > 0;
 
                 byte[] primaryBuf;
@@ -883,10 +1025,12 @@ namespace TagTool.Commands.Porting
                         }
 
                         byte[] linearSurf = extractor.ExtractSurface(srcLayer, startLevel + (int)level);
-                        if (compressToDxt5)
+                        if (convertToY8)
+                            linearSurf = ConvertBgraToY8(linearSurf, lw, lh);
+                        else if (compressToDxt5)
                             linearSurf = CompressBgraToDxt5(linearSurf, lw, lh, forceOpaqueAlpha);
                         else if (srcFormat == BitmapFormat.Dxn)
-                            linearSurf = BitmapConversionHelpers.Convert_BC5SNorm_To_ATI2(linearSurf, (int)lw, (int)lh);
+                            linearSurf = ConvertBc5SnormToXbox360Dxn(linearSurf);
 
                         byte[] swapped = EndianSwapTextureBytes(linearSurf, swapUnit);
                         uint layerBase = baseRegionOffset + lvlOffsets[level] + layer * lvlSliceStride[level];
@@ -921,7 +1065,12 @@ namespace TagTool.Commands.Porting
                 img.Width = (short)width;
                 img.Height = (short)height;
                 img.MipmapCount = (sbyte)(levels - 1);
-                if (compressToDxt5)
+                if (convertToY8)
+                {
+                    img.Format = BitmapFormat.Y8;
+                    img.Flags &= ~BitmapFlags.Compressed;
+                }
+                else if (compressToDxt5)
                 {
                     img.Format = BitmapFormat.Dxt5;
                     img.Flags |= BitmapFlags.Compressed;
@@ -938,6 +1087,9 @@ namespace TagTool.Commands.Porting
                 img.HighResPixelsSize = splitHighRes ? (int)baseSize : 0;
                 img.HardwareFormat = -1;
                 img.Flags &= ~BitmapFlags.PreferLowDetail;
+
+                if (!isLightmap)
+                    usedMccBitmReqBytes += primaryBuf.Length;
 
                 return new BitmapTextureInteropResource
                 {
@@ -1002,6 +1154,7 @@ namespace TagTool.Commands.Porting
             {
                 var srcBytes = srcVb.Data?.Data ?? Array.Empty<byte>();
                 int count = srcVb.Count;
+                int outCount = count;
                 var outMem = new MemoryStream();
                 var outElem = new VertexElementStream(outMem, EndianFormat.BigEndian);
                 var outWriter = new EndianWriter(outMem, EndianFormat.BigEndian);
@@ -1097,15 +1250,17 @@ namespace TagTool.Commands.Porting
 
                         case VertexBufferFormat.AmbientPrt:
                             newStride = 4;
+                            // Xbox 360 Halo 3 AmbientPrt packs 4 vertices per 4-byte UBYTE4N element (1 byte per vertex,
+                            // Count = ceil(vertexCount / 4)), matching retail 360 models and Halo 3 Reloaded's vfetch!
+                            outCount = (count + 3) / 4;
                             for (int i = 0; i < count; i++)
                             {
                                 var v = inStream.ReadAmbientPrtData();
                                 byte b = (byte)Math.Round(Math.Clamp(v.SHCoefficient, 0.0f, 1.0f) * 255.0f);
                                 outWriter.Write(b);
-                                outWriter.Write((byte)0);
-                                outWriter.Write((byte)0);
-                                outWriter.Write((byte)0);
                             }
+                            for (int pad = count; pad < outCount * 4; pad++)
+                                outWriter.Write((byte)0);
                             break;
 
                         case VertexBufferFormat.LinearPrt:
@@ -1201,7 +1356,7 @@ namespace TagTool.Commands.Porting
 
                 return new VertexBufferDefinition
                 {
-                    Count = count,
+                    Count = outCount,
                     Format = srcVb.Format,
                     VertexSize = newStride,
                     Data = new TagData(outMem.ToArray())
@@ -1224,7 +1379,7 @@ namespace TagTool.Commands.Porting
                 };
             }
 
-            TagResourceReference ConvertMccRenderGeometryResource(TagResourceReference mccResRef)
+            TagResourceReference ConvertMccRenderGeometryResource(TagResourceReference mccResRef, RenderGeometry ownerGeometry = null)
             {
                 if (mccResRef == null || mccResRef.Gen3ResourceID == DatumHandle.None)
                     return null;
@@ -1261,6 +1416,198 @@ namespace TagTool.Commands.Porting
                             Definition = ConvertMccIndexBufferToXbox360(ib.Definition)
                         });
                     }
+                }
+
+                // Convert MCC PC DX11 water meshes -> native Xbox 360 Halo 3 tessellated water buffers:
+                // MCC PC stores pre-expanded 156B/tri vertices in vb[6] (Unknown1C, stride 128) and packed 24B/corner
+                // (local_info float3 + base_texcoord float3) in vb[7] (TesselatedWaterParameters, indexed by ib[0] corner).
+                // Xbox 360 Halo 3 / Reloaded expects:
+                //   vb[6] = WaterTriangleIndices (stride 12: 3 x BE (ushort meshVertexIdx, ushort waterParamIdx) per water tri)
+                //   vb[7] = TesselatedWaterParameters (stride 36: BE local_info float3 @ +0, zeros @ +12, BE base_texcoord float3 @ +24)
+                //   ib[1] = tessellation factor export buffer (>= totalWaterTris * 12 bytes)
+                if (ownerGeometry?.Meshes != null && srcGeo.VertexBuffers != null && srcGeo.IndexBuffers != null)
+                {
+                    var convertedWaterVb6 = new HashSet<int>();
+                    var convertedWaterVb7 = new HashSet<int>();
+                    int convertedWaterMeshCount = 0;
+                    int convertedWaterTriTotal = 0;
+
+                    for (int mi = 0; mi < ownerGeometry.Meshes.Count; mi++)
+                    {
+                        var mesh = ownerGeometry.Meshes[mi];
+                        if (mesh?.Parts == null || mesh.VertexBufferIndices == null || mesh.IndexBufferIndices == null)
+                            continue;
+                        if (mesh.VertexBufferIndices.Length < 8 || mesh.IndexBufferIndices.Length < 2)
+                            continue;
+
+                        short vb6Idx = mesh.VertexBufferIndices[6];
+                        short vb7Idx = mesh.VertexBufferIndices[7];
+                        short ib0Idx = mesh.IndexBufferIndices[0];
+                        short ib1Idx = mesh.IndexBufferIndices[1];
+                        if (vb6Idx < 0 || vb6Idx >= srcGeo.VertexBuffers.Count) continue;
+                        if (srcGeo.VertexBuffers[vb6Idx].Definition.Format != VertexBufferFormat.Unknown1C) continue;
+                        if (ib0Idx < 0 || ib0Idx >= srcGeo.IndexBuffers.Count) continue;
+
+                        var waterParts = new List<(int PartIdx, Part Part)>();
+                        int maxWaterPartIdx = -1;
+                        for (int pi = 0; pi < mesh.Parts.Count; pi++)
+                        {
+                            var part = mesh.Parts[pi];
+                            if (part.FlagsNew.HasFlag(Part.PartFlagsNew.IsWaterSurface) && part.IndexCount.Value >= 3)
+                            {
+                                waterParts.Add((pi, part));
+                                if (pi > maxWaterPartIdx) maxWaterPartIdx = pi;
+                            }
+                        }
+                        if (waterParts.Count == 0) continue;
+
+                        byte[] mccIb0 = srcGeo.IndexBuffers[ib0Idx].Definition.Data?.Data;
+                        byte[] mccVb7 = (vb7Idx >= 0 && vb7Idx < srcGeo.VertexBuffers.Count)
+                            ? srcGeo.VertexBuffers[vb7Idx].Definition.Data?.Data : null;
+                        if (mccIb0 == null || mccIb0.Length < 6) continue;
+
+                        if (mesh.Water == null) mesh.Water = new List<Mesh.WaterBlock>();
+                        while (mesh.Water.Count <= maxWaterPartIdx)
+                            mesh.Water.Add(new Mesh.WaterBlock { Value = 0 });
+
+                        var uniqueWaterVerts = new List<(uint f0, uint f1, uint f2, uint f3, uint f4, uint f5)>();
+                        var uniqueWaterMap = new Dictionary<(uint, uint, uint, uint, uint, uint), ushort>();
+                        using var triOut = new MemoryStream();
+                        int runningWaterIdx = 0;
+                        int totalWaterTris = 0;
+
+                        foreach (var (partIdx, wp) in waterParts)
+                        {
+                            mesh.Water[partIdx] = new Mesh.WaterBlock { Value = (short)Math.Min(runningWaterIdx, (int)short.MaxValue) };
+                            int firstIdx = wp.FirstIndex.Value;
+                            int triCount = wp.IndexCount.Value / 3;
+                            for (int t = 0; t < triCount; t++)
+                            {
+                                for (int k = 0; k < 3; k++)
+                                {
+                                    int c = firstIdx + t * 3 + k;
+                                    ushort meshVIdx = (c * 2 + 1 < mccIb0.Length)
+                                        ? (ushort)(mccIb0[c * 2] | (mccIb0[c * 2 + 1] << 8)) : (ushort)0;
+
+                                    uint f0 = 0, f1 = 0, f2 = 0, f3 = 0, f4 = 0x3F800000u, f5 = 0;
+                                    int off7 = c * 24;
+                                    if (mccVb7 != null && off7 + 24 <= mccVb7.Length)
+                                    {
+                                        f0 = (uint)(mccVb7[off7 + 0] | (mccVb7[off7 + 1] << 8) | (mccVb7[off7 + 2] << 16) | (mccVb7[off7 + 3] << 24));
+                                        f1 = (uint)(mccVb7[off7 + 4] | (mccVb7[off7 + 5] << 8) | (mccVb7[off7 + 6] << 16) | (mccVb7[off7 + 7] << 24));
+                                        f2 = (uint)(mccVb7[off7 + 8] | (mccVb7[off7 + 9] << 8) | (mccVb7[off7 + 10] << 16) | (mccVb7[off7 + 11] << 24));
+                                        f3 = (uint)(mccVb7[off7 + 12] | (mccVb7[off7 + 13] << 8) | (mccVb7[off7 + 14] << 16) | (mccVb7[off7 + 15] << 24));
+                                        f4 = (uint)(mccVb7[off7 + 16] | (mccVb7[off7 + 17] << 8) | (mccVb7[off7 + 18] << 16) | (mccVb7[off7 + 19] << 24));
+                                        f5 = (uint)(mccVb7[off7 + 20] | (mccVb7[off7 + 21] << 8) | (mccVb7[off7 + 22] << 16) | (mccVb7[off7 + 23] << 24));
+                                    }
+
+                                    var key = (f0, f1, f2, f3, f4, f5);
+                                    if (!uniqueWaterMap.TryGetValue(key, out ushort waterVIdx))
+                                    {
+                                        if (uniqueWaterVerts.Count < ushort.MaxValue)
+                                        {
+                                            waterVIdx = (ushort)uniqueWaterVerts.Count;
+                                            uniqueWaterVerts.Add(key);
+                                            uniqueWaterMap[key] = waterVIdx;
+                                        }
+                                        else
+                                        {
+                                            waterVIdx = (ushort)(uniqueWaterVerts.Count - 1);
+                                        }
+                                    }
+
+                                    // Write BE (ushort meshVIdx, ushort waterVIdx)
+                                    triOut.WriteByte((byte)(meshVIdx >> 8));
+                                    triOut.WriteByte((byte)(meshVIdx & 0xFF));
+                                    triOut.WriteByte((byte)(waterVIdx >> 8));
+                                    triOut.WriteByte((byte)(waterVIdx & 0xFF));
+                                }
+                                totalWaterTris++;
+                            }
+                            runningWaterIdx += wp.IndexCount.Value;
+                        }
+
+                        if (totalWaterTris == 0) continue;
+
+                        byte[] newVb7Bytes = new byte[uniqueWaterVerts.Count * 36];
+                        for (int vi = 0; vi < uniqueWaterVerts.Count; vi++)
+                        {
+                            var wv = uniqueWaterVerts[vi];
+                            int o = vi * 36;
+                            // POSITION1 (local_info) @ +0
+                            BinaryPrimitives.WriteUInt32BigEndian(newVb7Bytes.AsSpan(o + 0, 4), wv.f0);
+                            BinaryPrimitives.WriteUInt32BigEndian(newVb7Bytes.AsSpan(o + 4, 4), wv.f1);
+                            BinaryPrimitives.WriteUInt32BigEndian(newVb7Bytes.AsSpan(o + 8, 4), wv.f2);
+                            // POSITION2 @ +12 stays zero
+                            // POSITION3 (base_texcoord) @ +24
+                            BinaryPrimitives.WriteUInt32BigEndian(newVb7Bytes.AsSpan(o + 24, 4), wv.f3);
+                            BinaryPrimitives.WriteUInt32BigEndian(newVb7Bytes.AsSpan(o + 28, 4), wv.f4);
+                            BinaryPrimitives.WriteUInt32BigEndian(newVb7Bytes.AsSpan(o + 32, 4), wv.f5);
+                        }
+
+                        var newVb6Def = new VertexBufferDefinition
+                        {
+                            Count = totalWaterTris,
+                            Format = VertexBufferFormat.WaterTriangleIndices,
+                            VertexSize = 12,
+                            Data = new TagData(triOut.ToArray())
+                        };
+                        var newVb7Def = new VertexBufferDefinition
+                        {
+                            Count = uniqueWaterVerts.Count,
+                            Format = VertexBufferFormat.TesselatedWaterParameters,
+                            VertexSize = 36,
+                            Data = new TagData(newVb7Bytes)
+                        };
+
+                        if (convertedWaterVb6.Add(vb6Idx))
+                        {
+                            dstGeo.VertexBuffers[vb6Idx].Definition = newVb6Def;
+                        }
+                        else
+                        {
+                            mesh.VertexBufferIndices[6] = (short)dstGeo.VertexBuffers.Count;
+                            dstGeo.VertexBuffers.Add(new D3DStructure<VertexBufferDefinition> { Definition = newVb6Def });
+                        }
+
+                        if (vb7Idx >= 0 && vb7Idx < dstGeo.VertexBuffers.Count && convertedWaterVb7.Add(vb7Idx))
+                        {
+                            dstGeo.VertexBuffers[vb7Idx].Definition = newVb7Def;
+                        }
+                        else
+                        {
+                            mesh.VertexBufferIndices[7] = (short)dstGeo.VertexBuffers.Count;
+                            dstGeo.VertexBuffers.Add(new D3DStructure<VertexBufferDefinition> { Definition = newVb7Def });
+                        }
+
+                        int neededFactorBytes = totalWaterTris * 12;
+                        if (ib1Idx < 0 || ib1Idx >= dstGeo.IndexBuffers.Count)
+                        {
+                            byte[] fbuf = new byte[neededFactorBytes];
+                            Array.Fill(fbuf, (byte)0xCD);
+                            mesh.IndexBufferIndices[1] = (short)dstGeo.IndexBuffers.Count;
+                            dstGeo.IndexBuffers.Add(new D3DStructure<IndexBufferDefinition>
+                            {
+                                Definition = new IndexBufferDefinition { Format = IndexBufferFormat.TriangleList, Data = new TagData(fbuf) }
+                            });
+                        }
+                        else
+                        {
+                            var ib1Def = dstGeo.IndexBuffers[ib1Idx].Definition;
+                            if (ib1Def.Data?.Data == null || ib1Def.Data.Data.Length < neededFactorBytes)
+                            {
+                                byte[] fbuf = new byte[neededFactorBytes];
+                                Array.Fill(fbuf, (byte)0xCD);
+                                ib1Def.Data = new TagData(fbuf);
+                            }
+                        }
+
+                        convertedWaterMeshCount++;
+                        convertedWaterTriTotal += totalWaterTris;
+                    }
+
+                    if (convertedWaterMeshCount > 0)
+                        Console.WriteLine($"    [water geometry -> 360] Rebuilt {convertedWaterMeshCount} MCC water mesh(es) ({convertedWaterTriTotal} tris) to native WaterTriangleIndices + TesselatedWaterParameters.");
                 }
 
                 return dest.ResourceCacheGen3.CreateRenderGeometryApiResource(dstGeo);
@@ -1605,6 +1952,40 @@ namespace TagTool.Commands.Porting
                 return dest.StringTableGen3.AddString(s);
             }
 
+            // Halo 3's find_named_block_entry_with_size() binary-searches jmad lookup blocks using signed
+            // 32-bit int StringId comparisons (*element > key / *element < key). After StringIds are remapped
+            // into dest.StringTable, every sorted lookup table on a ModelAnimationGraph MUST be re-sorted so
+            // Halo 3's binary search never misses modes (e.g. warthog_d), weapon classes/types, actions, overlays,
+            // death/damage blocks, or weapon type remaps!
+            void SortAnimationGraphLookupTables(ModelAnimationGraph jmad)
+            {
+                if (jmad == null) return;
+                static int CmpSid(StringId a, StringId b) => unchecked((int)a.Value).CompareTo(unchecked((int)b.Value));
+                if (jmad.Modes != null)
+                {
+                    jmad.Modes.Sort((a, b) => CmpSid(a.Name, b.Name));
+                    foreach (var m in jmad.Modes)
+                    {
+                        if (m?.WeaponClass == null) continue;
+                        m.WeaponClass.Sort((a, b) => CmpSid(a.Label, b.Label));
+                        foreach (var wc in m.WeaponClass)
+                        {
+                            if (wc?.WeaponType == null) continue;
+                            wc.WeaponType.Sort((a, b) => CmpSid(a.Label, b.Label));
+                            foreach (var wt in wc.WeaponType)
+                            {
+                                var set = wt?.Set;
+                                if (set == null) continue;
+                                set.Actions?.Sort((a, b) => CmpSid(a.Label, b.Label));
+                                set.Overlays?.Sort((a, b) => CmpSid(a.Label, b.Label));
+                                set.DeathAndDamage?.Sort((a, b) => CmpSid(a.Label, b.Label));
+                            }
+                        }
+                    }
+                }
+                jmad.WeaponList?.Sort((a, b) => CmpSid(a.WeaponName, b.WeaponName));
+            }
+
             // Find best matching retail 360 rmt2 name for an MCC rmt2 name across all H3EK shader families
             string ResolveRetailRmt2Name(string mccRmt2Name)
             {
@@ -1650,7 +2031,10 @@ namespace TagTool.Commands.Porting
                         srcOpts[5] = srcOpts[5] == 5 ? 3 : 1; // from_flat_exture_as_cubemap -> from_flat_texture; custom_map -> per_pixel
                     if (srcOpts.Length > 6 && srcOpts[6] >= 9)
                         srcOpts[6] = srcOpts[6] == 11 ? 4 : 1; // illum_change_color -> change_color; *_four_cc -> simple
-                    weights = new[] { 8, 5, 10, 6, 10, 3, 6, 15, 2, 2 };
+                    // Prioritize primary visual channels (BlendMode=28, Albedo=22, AlphaTest=20, SelfIllum=12,
+                    // Bump=10, EnvMap=10) over MaterialModel (7) so shaders never drop color_mask_map,
+                    // self_illum_map, or static environment_map just to keep a secondary material_model variant!
+                    weights = new[] { 22, 10, 20, 8, 7, 10, 12, 28, 6, 3 };
                 }
                 else if (folder.Equals(@"shaders\halogram_templates\", StringComparison.OrdinalIgnoreCase))
                 {
@@ -1679,7 +2063,9 @@ namespace TagTool.Commands.Porting
                 {
                     if (srcOpts.Length > 2 && srcOpts[2] >= 3) srcOpts[2] = 1; // static_ssr -> static
                     if (srcOpts.Length > 7 && srcOpts[7] >= 3) srcOpts[7] = 1; // foam both -> auto
-                    weights = new[] { 10, 8, 8, 8, 6, 4, 6, 5 };
+                    // Weight foam higher when MCC explicitly had foam=none (0) so we prefer a foam=none template if available.
+                    int foamW = (srcOpts.Length > 7 && srcOpts[7] == 0) ? 14 : 5;
+                    weights = new[] { 10, 12, 8, 8, 6, 4, 6, foamW };
                 }
                 else if (folder.Equals(@"shaders\decal_templates\", StringComparison.OrdinalIgnoreCase))
                 {
@@ -1695,7 +2081,7 @@ namespace TagTool.Commands.Porting
                 else if (folder.Equals(@"shaders\custom_templates\", StringComparison.OrdinalIgnoreCase))
                 {
                     targetCatLen = Math.Min(srcOpts.Length, 10);
-                    weights = new[] { 8, 5, 10, 6, 10, 3, 6, 15, 2, 2 };
+                    weights = new[] { 22, 10, 20, 8, 7, 10, 12, 28, 6, 3 };
                 }
                 else
                 {
@@ -2754,6 +3140,11 @@ namespace TagTool.Commands.Porting
                         break;
                     case "model_animation_tag_resource":
                         var ma = donor.ResourceCache.GetModelAnimationTagResource(donorRef);
+                        if (ma?.GroupMembers != null)
+                        {
+                            foreach (var member in ma.GroupMembers)
+                                member.Name = RemapStringId(donor, member.Name);
+                        }
                         created = ma != null ? dest.ResourceCacheGen3.CreateModelAnimationGraphResource(ma) : null;
                         break;
                     case "sound_resource_definition":
@@ -3023,6 +3414,12 @@ namespace TagTool.Commands.Porting
                     Console.WriteLine($"  [rmt2 fallback] {tagName}: {sp.Template.Name} -> {targetRmt2Name}");
                 }
 
+                // Extract animated shader parameter bindings from MCC BEFORE overwriting sp constants/template!
+                // ShaderFunctionHelper.GetAnimatedParameters reads only MCC SourceIndex + FunctionIndex (never MCC's DX11 RegisterIndex).
+                var animatedParams = (sp.Functions != null && sp.Functions.Count > 0)
+                    ? ShaderFunctionHelper.GetAnimatedParameters(mcc, rm, mccRmt2)
+                    : new List<ShaderFunctionHelper.AnimatedParameter>();
+
                 // Port the native retail 360 rmt2 (with its native 360 vtsh & pixl!)
                 string donorPath = retailRmt2Donor[targetRmt2Name];
                 var donor = donorCaches[donorPath];
@@ -3059,8 +3456,42 @@ namespace TagTool.Commands.Porting
                 for (int i = 0; i < (retRmt2.TextureParameterNames?.Count ?? 0); i++)
                     retTexParamNames.Add(donor.StringTable.GetString(retRmt2.TextureParameterNames[i].Name) ?? "");
 
+                bool isWaterTemplate = targetRmt2Name.StartsWith(@"shaders\water_templates\", StringComparison.OrdinalIgnoreCase);
+                bool mccWaterFoamNone = false;
+                bool mccWaterGlobalShapeNone = false;
+                if (isWaterTemplate && sp.Template?.Name != null)
+                {
+                    var wOpts = sp.Template.Name.Substring(sp.Template.Name.LastIndexOf('\\') + 1)
+                        .Split('_', StringSplitOptions.RemoveEmptyEntries);
+                    if (wOpts.Length > 6 && int.TryParse(wOpts[6], out int gsOpt) && gsOpt == 0)
+                        mccWaterGlobalShapeNone = true;
+                    if (wOpts.Length > 7 && int.TryParse(wOpts[7], out int fmOpt) && fmOpt == 0)
+                        mccWaterFoamNone = true;
+                }
+
                 RenderMethod.RenderMethodPostprocessBlock.RealConstant DefaultMissingRealConstant(string pname)
                 {
+                    if (isWaterTemplate)
+                    {
+                        // CRITICAL: In Halo 3 water_shading.fx:
+                        //   foam_factor_auto = pow(saturate((base_tex.z - foam_height) / saturate(base_tex.w - foam_height)), foam_pow);
+                        // Leaving foam_pow = 0 causes pow(x, 0) = 1.0 everywhere -> solid white foam across the entire pond!
+                        if (pname.Equals("foam_height", StringComparison.OrdinalIgnoreCase))
+                        {
+                            float fh = mccWaterFoamNone ? 1000f : 1f;
+                            return new RenderMethod.RenderMethodPostprocessBlock.RealConstant { Arg0 = fh, Arg1 = fh, Arg2 = fh, Arg3 = fh };
+                        }
+                        if (pname.Equals("foam_pow", StringComparison.OrdinalIgnoreCase))
+                        {
+                            float fp = mccWaterFoamNone ? 10f : 2f;
+                            return new RenderMethod.RenderMethodPostprocessBlock.RealConstant { Arg0 = fp, Arg1 = fp, Arg2 = fp, Arg3 = fp };
+                        }
+                        if (pname.Equals("globalshape_infuence_depth", StringComparison.OrdinalIgnoreCase))
+                        {
+                            float gs = mccWaterGlobalShapeNone ? 0.0001f : 1f;
+                            return new RenderMethod.RenderMethodPostprocessBlock.RealConstant { Arg0 = gs, Arg1 = gs, Arg2 = gs, Arg3 = gs };
+                        }
+                    }
                     if (retTexParamNames.Contains(pname) ||
                         pname.EndsWith("_map", StringComparison.OrdinalIgnoreCase) ||
                         pname.EndsWith("_xform", StringComparison.OrdinalIgnoreCase) ||
@@ -3092,6 +3523,12 @@ namespace TagTool.Commands.Porting
                         }
                         return new RenderMethod.RenderMethodPostprocessBlock.RealConstant { Arg0 = power, Arg1 = power, Arg2 = power, Arg3 = power };
                     }
+                    if (pname.Equals("water_color_pure", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (mccRealIdx.TryGetValue("water_diffuse", out int wdIdx) && wdIdx < sp.RealConstants.Count)
+                            return sp.RealConstants[wdIdx];
+                        return new RenderMethod.RenderMethodPostprocessBlock.RealConstant { Arg0 = 0.05f, Arg1 = 0.12f, Arg2 = 0.10f, Arg3 = 1f };
+                    }
                     if (pname.Equals("fresnel_curve_steepness", StringComparison.OrdinalIgnoreCase))
                     {
                         return new RenderMethod.RenderMethodPostprocessBlock.RealConstant { Arg0 = 5f, Arg1 = 5f, Arg2 = 5f, Arg3 = 5f };
@@ -3104,11 +3541,14 @@ namespace TagTool.Commands.Porting
                     {
                         return new RenderMethod.RenderMethodPostprocessBlock.RealConstant { Arg0 = 0f, Arg1 = 0f, Arg2 = 0f, Arg3 = 0f };
                     }
+                    if (pname.Equals("env_roughness_scale", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return new RenderMethod.RenderMethodPostprocessBlock.RealConstant { Arg0 = 0.5f, Arg1 = 0.5f, Arg2 = 0.5f, Arg3 = 0.5f };
+                    }
                     if (pname.EndsWith("_tint", StringComparison.OrdinalIgnoreCase) ||
                         pname.EndsWith("_color", StringComparison.OrdinalIgnoreCase) ||
                         pname.Equals("diffuse_coefficient", StringComparison.OrdinalIgnoreCase) ||
-                        pname.Equals("bump_detail_coefficient", StringComparison.OrdinalIgnoreCase) ||
-                        pname.Equals("env_roughness_scale", StringComparison.OrdinalIgnoreCase))
+                        pname.Equals("bump_detail_coefficient", StringComparison.OrdinalIgnoreCase))
                     {
                         return new RenderMethod.RenderMethodPostprocessBlock.RealConstant { Arg0 = 1f, Arg1 = 1f, Arg2 = 1f, Arg3 = 1f };
                     }
@@ -3178,37 +3618,90 @@ namespace TagTool.Commands.Porting
                 }
 
                 // Remap TextureConstants
+                CachedTagGen3 ResolveDefaultBitm(string bitmName, CachedTagGen3 fallback)
+                {
+                    string key = bitmName + ".bitm";
+                    if (destTagIndex.TryGetValue(key, out var existing))
+                        return existing;
+                    if (retailTagDonor.TryGetValue(key, out var dPath))
+                    {
+                        var dCache = donorCaches[dPath];
+                        var dTag = dCache.TagCache.GetTag(bitmName, new Tag("bitm"));
+                        if (dTag != null) return PortTagFromSource(dCache, GetDonorStream(dPath), dTag);
+                    }
+                    return fallback;
+                }
                 var defaultGrayBitm = destTagIndex.TryGetValue(@"shaders\default_bitmaps\bitmaps\gray_50_percent.bitm", out var gb)
                     ? gb : dest.TagCacheGen3.Instances.First(t => t != null && t.Group.Tag == "bitm");
-                CachedTagGen3 defaultCubeBitm = null;
-                if (destTagIndex.TryGetValue(@"shaders\default_bitmaps\bitmaps\default_dynamic_cube_map.bitm", out var cb))
-                    defaultCubeBitm = cb;
-                else if (retailTagDonor.TryGetValue(@"shaders\default_bitmaps\bitmaps\default_dynamic_cube_map.bitm", out var cbDonorPath))
+                var defaultBlackBitm = ResolveDefaultBitm(@"shaders\default_bitmaps\bitmaps\color_black", defaultGrayBitm);
+                var defaultCubeBitm = ResolveDefaultBitm(@"shaders\default_bitmaps\bitmaps\default_dynamic_cube_map", null);
+                var defaultVectorBitm = ResolveDefaultBitm(@"shaders\default_bitmaps\bitmaps\default_vector", defaultGrayBitm);
+                var defaultDetailBitm = ResolveDefaultBitm(@"shaders\default_bitmaps\bitmaps\default_detail", defaultGrayBitm);
+
+                // Check if use_material_texture is disabled (0) on an MCC PBR shader mapped to cook_torrance:
+                // if so, the 2K *_rough PBR material_texture is NEVER sampled by the Xbox 360 pixel shader —
+                // skip porting it so we don't waste tens of MB of physical RAM & LRUV cache on unused textures!
+                bool materialTextureDisabled = false;
+                if (isMccPbrMaterial && retRmt2.RealParameterNames != null)
                 {
-                    var cbDonor = donorCaches[cbDonorPath];
-                    var cbTag = cbDonor.TagCache.GetTag(@"shaders\default_bitmaps\bitmaps\default_dynamic_cube_map", new Tag("bitm"));
-                    if (cbTag != null) defaultCubeBitm = PortTagFromSource(cbDonor, GetDonorStream(cbDonorPath), cbTag);
+                    int umtIdx = retRmt2.RealParameterNames.FindIndex(p =>
+                        string.Equals(donor.StringTable.GetString(p.Name), "use_material_texture", StringComparison.OrdinalIgnoreCase));
+                    if (umtIdx >= 0 && umtIdx < newReals.Count && newReals[umtIdx].Arg0 == 0f)
+                        materialTextureDisabled = true;
                 }
 
-                bool isWaterTemplate = targetRmt2Name.StartsWith(@"shaders\water_templates\", StringComparison.OrdinalIgnoreCase);
+                bool waterEnvMapWasNotCube = false;
+                var oldTexToNewTex = new Dictionary<int, int>();
                 var newTextures = new List<RenderMethod.RenderMethodPostprocessBlock.TextureConstant>();
                 for (int i = 0; i < (retRmt2.TextureParameterNames?.Count ?? 0); i++)
                 {
                     string pname = donor.StringTable.GetString(retRmt2.TextureParameterNames[i].Name) ?? "";
-                    bool expectsCube = !isWaterTemplate && (
+                    bool expectsCube = !pname.Equals("flat_environment_map", StringComparison.OrdinalIgnoreCase) && (
                                        pname.IndexOf("environment_map", StringComparison.OrdinalIgnoreCase) >= 0
                                     || pname.IndexOf("cube_map", StringComparison.OrdinalIgnoreCase) >= 0);
+                    bool expectsBump = pname.IndexOf("bump", StringComparison.OrdinalIgnoreCase) >= 0
+                                    || pname.IndexOf("normal", StringComparison.OrdinalIgnoreCase) >= 0;
+                    bool expectsDetail = !expectsBump && pname.IndexOf("detail", StringComparison.OrdinalIgnoreCase) >= 0
+                                      && pname.IndexOf("illum", StringComparison.OrdinalIgnoreCase) < 0
+                                      && pname.IndexOf("mask", StringComparison.OrdinalIgnoreCase) < 0;
+                    if (isWaterTemplate && mccWaterFoamNone &&
+                        (pname.Equals("foam_texture", StringComparison.OrdinalIgnoreCase) ||
+                         pname.Equals("foam_texture_detail", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        newTextures.Add(new RenderMethod.RenderMethodPostprocessBlock.TextureConstant
+                        {
+                            Bitmap = defaultBlackBitm,
+                            TextureTransformConstantIndex = -1
+                        });
+                        continue;
+                    }
+                    if (materialTextureDisabled && pname.Equals("material_texture", StringComparison.OrdinalIgnoreCase))
+                    {
+                        newTextures.Add(new RenderMethod.RenderMethodPostprocessBlock.TextureConstant
+                        {
+                            Bitmap = defaultGrayBitm,
+                            TextureTransformConstantIndex = -1
+                        });
+                        continue;
+                    }
                     if (mccTexIdx.TryGetValue(pname, out int srcIdx) && srcIdx < sp.TextureConstants.Count)
                     {
+                        oldTexToNewTex[srcIdx] = i;
                         var tc = sp.TextureConstants[srcIdx];
                         var srcBitmTag = tc.Bitmap;
                         tc.Bitmap = PortTagFromSource(mcc, mccStream, srcBitmTag);
-                        // Guard against MCC shaders (e.g. water environment_map = color_white) binding a 2D bitmap to a CubeMap sampler
+                        // Guard against MCC shaders (e.g. water environment_map = color_white) binding a 2D bitmap to a CubeMap sampler.
+                        // On MCC DX11 a 2D texture in a TextureCube slot silently samples (0,0,0,0), whereas Halo 3 Reloaded binds
+                        // g_dummy_cube (0xffffffff = pure white), which multiplied by water reflection_coefficient (e.g. 600) blows out solid white!
                         if (expectsCube && defaultCubeBitm != null && srcBitmTag != null)
                         {
                             var srcBitmDef = mcc.Deserialize<Bitmap>(mccStream, (CachedTagGen3)srcBitmTag);
                             if (srcBitmDef?.Images == null || srcBitmDef.Images.Count == 0 || srcBitmDef.Images[0].Type != BitmapType.CubeMap)
+                            {
                                 tc.Bitmap = defaultCubeBitm;
+                                if (isWaterTemplate)
+                                    waterEnvMapWasNotCube = true;
+                            }
                         }
                         if (tc.TextureTransformConstantIndex >= 0)
                             tc.TextureTransformConstantIndex = oldRealToNewReal.TryGetValue(tc.TextureTransformConstantIndex, out int mapped)
@@ -3220,12 +3713,28 @@ namespace TagTool.Commands.Porting
                     }
                     else
                     {
+                        CachedTagGen3 fallbackBitm = (expectsCube && defaultCubeBitm != null) ? defaultCubeBitm
+                                                   : expectsBump ? defaultVectorBitm
+                                                   : expectsDetail ? defaultDetailBitm
+                                                   : defaultGrayBitm;
+                        if (isWaterTemplate && expectsCube)
+                            waterEnvMapWasNotCube = true;
                         newTextures.Add(new RenderMethod.RenderMethodPostprocessBlock.TextureConstant
                         {
-                            Bitmap = (expectsCube && defaultCubeBitm != null) ? defaultCubeBitm : defaultGrayBitm,
+                            Bitmap = fallbackBitm,
                             TextureTransformConstantIndex = -1
                         });
                     }
+                }
+
+                // If a water shader had no valid CubeMap for environment_map (so MCC DX11 sampled 0 reflection),
+                // zero reflection_coefficient so default_dynamic_cube_map * 600 never blows out to blinding white!
+                if (waterEnvMapWasNotCube && retRmt2.RealParameterNames != null)
+                {
+                    int reflIdx = retRmt2.RealParameterNames.FindIndex(p =>
+                        string.Equals(donor.StringTable.GetString(p.Name), "reflection_coefficient", StringComparison.OrdinalIgnoreCase));
+                    if (reflIdx >= 0 && reflIdx < newReals.Count)
+                        newReals[reflIdx] = new RenderMethod.RenderMethodPostprocessBlock.RealConstant { Arg0 = 0f, Arg1 = 0f, Arg2 = 0f, Arg3 = 0f };
                 }
 
                 // Remap IntegerConstants
@@ -3248,21 +3757,25 @@ namespace TagTool.Commands.Porting
                         newBools |= (1u << i);
                 }
 
-                // Remap QueryableProperties indices safely
+                // Remap QueryableProperties indices safely using Halo 3's exact slot layout:
+                // Slots 0, 1, 2, 3, 5 = Texture parameter indices; Slot 4 = Real parameter index; Slots 6..7 = unused (-1).
                 if (sp.QueryableProperties != null)
                 {
                     for (int q = 0; q < sp.QueryableProperties.Length; q++)
                     {
                         short idx = sp.QueryableProperties[q];
                         if (idx < 0) continue;
-                        // Indices 0..4 are texture params, 5..7 are real params in H3
-                        if (q < 5)
+                        if (q == 0 || q == 1 || q == 2 || q == 3 || q == 5)
                         {
-                            if (idx >= newTextures.Count) sp.QueryableProperties[q] = -1;
+                            sp.QueryableProperties[q] = oldTexToNewTex.TryGetValue(idx, out int mappedTex) ? (short)mappedTex : (short)-1;
+                        }
+                        else if (q == 4)
+                        {
+                            sp.QueryableProperties[q] = oldRealToNewReal.TryGetValue(idx, out int mappedReal) ? (short)mappedReal : (short)-1;
                         }
                         else
                         {
-                            sp.QueryableProperties[q] = oldRealToNewReal.TryGetValue(idx, out int mapped) ? (short)mapped : (short)-1;
+                            sp.QueryableProperties[q] = -1;
                         }
                     }
                 }
@@ -3273,15 +3786,174 @@ namespace TagTool.Commands.Porting
                 sp.IntegerConstants = newInts;
                 sp.BooleanConstants = newBools;
                 sp.ConstantBufferResource = null;
-                // ALWAYS clear MCC DX11 animated shader routing (EntryPoints/Passes/RoutingInfo/Functions):
-                // MCC stores DX11 constant-buffer-encoded register indices (0x7000+/0x7100+, e.g. 28932) in
-                // sp.RoutingInfo[i].RegisterIndex instead of Xbox 360 Xenos register indices (0..255). Passing those
-                // to Halo 3's render_method_submit_compute_constant_masks overflows the 256-bit stack constant mask
-                // (pixel_mask[reg/64+1]) and crashes with an access violation!
-                sp.EntryPoints?.Clear();
-                sp.Passes?.Clear();
-                sp.RoutingInfo?.Clear();
-                sp.Functions?.Clear();
+
+                // Rebuild Xbox 360 animated shader routing (EntryPoints/Passes/RoutingInfo/Functions) against retail 360 retRmt2!
+                // MCC stores DX11 constant-buffer-encoded register indices (0x7000+/0x7100+) in sp.RoutingInfo[i].RegisterIndex;
+                // rebuilding directly from retRmt2 yields genuine Xbox 360 Xenos register indices (0..255 / sampler 0..31) so
+                // water waves, waterfalls, grav lift beams, holograms, shields, and scrolling effects animate natively without crashing!
+                var newEntryPoints = new List<TagBlockIndex>();
+                var newPasses = new List<RenderMethod.RenderMethodPostprocessBlock.RenderMethodPostprocessPassBlock>();
+                var newRoutingInfo = new List<RenderMethod.RenderMethodPostprocessBlock.RenderMethodRoutingInfoBlock>();
+
+                if (animatedParams.Count > 0 && sp.Functions != null && sp.Functions.Count > 0 &&
+                    retRmt2.EntryPoints != null && retRmt2.Passes != null && retRmt2.RoutingInfo != null)
+                {
+                    // 1. Convert MCC LE TagFunctions -> Xbox 360 BE and remap InputName/RangeName StringIds
+                    foreach (var fn in sp.Functions)
+                    {
+                        fn.InputName = RemapStringId(mcc, fn.InputName);
+                        fn.RangeName = RemapStringId(mcc, fn.RangeName);
+                        if (float.IsNaN(fn.TimePeriod) || float.IsInfinity(fn.TimePeriod))
+                            fn.TimePeriod = 1.0f;
+                        if (fn.Function?.Data != null && fn.Function.Data.Length >= 32)
+                            ConvertMccTagFunctionTo360(fn.Function.Data);
+                    }
+
+                    // 2. Mirror retRmt2.EntryPoints & retRmt2.Passes 1:1 and emit valid Xbox 360 RoutingInfo blocks
+                    foreach (var ep in retRmt2.EntryPoints)
+                        newEntryPoints.Add(new TagBlockIndex { Offset = ep.Offset, Count = ep.Count });
+
+                    for (int pIdx = 0; pIdx < retRmt2.Passes.Count; pIdx++)
+                    {
+                        var rmtPass = retRmt2.Passes[pIdx];
+                        var rmPass = new RenderMethod.RenderMethodPostprocessBlock.RenderMethodPostprocessPassBlock();
+
+                        var texRoutes = new List<RenderMethod.RenderMethodPostprocessBlock.RenderMethodRoutingInfoBlock>();
+                        var vsRoutes = new List<RenderMethod.RenderMethodPostprocessBlock.RenderMethodRoutingInfoBlock>();
+                        var psRoutes = new List<RenderMethod.RenderMethodPostprocessBlock.RenderMethodRoutingInfoBlock>();
+
+                        // Collect parameter mappings present in this retail 360 rmt2 pass
+                        void GatherPassRoutes(ParameterUsage usage, Dictionary<string, List<RenderMethodTemplate.RoutingInfoBlock>> map)
+                        {
+                            var range = rmtPass.Values[(int)usage];
+                            for (int ri = range.Offset; ri < range.Offset + range.Count && ri < retRmt2.RoutingInfo.Count; ri++)
+                            {
+                                var rb = retRmt2.RoutingInfo[ri];
+                                string pName = null;
+                                if (usage == ParameterUsage.Texture && rb.SourceIndex < (retRmt2.TextureParameterNames?.Count ?? 0))
+                                    pName = donor.StringTable.GetString(retRmt2.TextureParameterNames[rb.SourceIndex].Name);
+                                else if ((usage == ParameterUsage.VS_Real || usage == ParameterUsage.PS_Real) && rb.SourceIndex < (retRmt2.RealParameterNames?.Count ?? 0))
+                                    pName = donor.StringTable.GetString(retRmt2.RealParameterNames[rb.SourceIndex].Name);
+                                if (string.IsNullOrEmpty(pName)) continue;
+                                if (!map.TryGetValue(pName, out var lst)) { lst = new List<RenderMethodTemplate.RoutingInfoBlock>(); map[pName] = lst; }
+                                lst.Add(rb);
+                            }
+                        }
+
+                        var passTexMap = new Dictionary<string, List<RenderMethodTemplate.RoutingInfoBlock>>(StringComparer.OrdinalIgnoreCase);
+                        var passVsMap = new Dictionary<string, List<RenderMethodTemplate.RoutingInfoBlock>>(StringComparer.OrdinalIgnoreCase);
+                        var passPsMap = new Dictionary<string, List<RenderMethodTemplate.RoutingInfoBlock>>(StringComparer.OrdinalIgnoreCase);
+                        GatherPassRoutes(ParameterUsage.Texture, passTexMap);
+                        GatherPassRoutes(ParameterUsage.VS_Real, passVsMap);
+                        GatherPassRoutes(ParameterUsage.PS_Real, passPsMap);
+
+                        foreach (var ap in animatedParams)
+                        {
+                            if (string.IsNullOrEmpty(ap.Name) || ap.FunctionIndex < 0 || ap.FunctionIndex >= sp.Functions.Count)
+                                continue;
+
+                            if (ap.Type == ShaderFunctionHelper.ParameterType.Texture)
+                            {
+                                if (passTexMap.TryGetValue(ap.Name, out var rbs))
+                                {
+                                    foreach (var rb in rbs)
+                                    {
+                                        int reg = rb.DestinationIndex + ((rb.Flags & 1) != 0 ? 20 : 0);
+                                        if (reg >= 0 && reg < 32 && rb.SourceIndex < newTextures.Count && texRoutes.Count < 63)
+                                        {
+                                            texRoutes.Add(new RenderMethod.RenderMethodPostprocessBlock.RenderMethodRoutingInfoBlock
+                                            {
+                                                RegisterIndex = (short)reg,
+                                                FunctionIndex = (byte)ap.FunctionIndex,
+                                                SourceIndex = rb.SourceIndex
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            else if (ap.Type == ShaderFunctionHelper.ParameterType.Real)
+                            {
+                                if (passVsMap.TryGetValue(ap.Name, out var vsRbs))
+                                {
+                                    foreach (var rb in vsRbs)
+                                    {
+                                        if (rb.DestinationIndex < 256 && rb.SourceIndex < newReals.Count && vsRoutes.Count < 63)
+                                        {
+                                            vsRoutes.Add(new RenderMethod.RenderMethodPostprocessBlock.RenderMethodRoutingInfoBlock
+                                            {
+                                                RegisterIndex = (short)rb.DestinationIndex,
+                                                FunctionIndex = (byte)ap.FunctionIndex,
+                                                SourceIndex = rb.SourceIndex
+                                            });
+                                        }
+                                    }
+                                }
+                                if (passPsMap.TryGetValue(ap.Name, out var psRbs))
+                                {
+                                    foreach (var rb in psRbs)
+                                    {
+                                        if (rb.DestinationIndex < 256 && rb.SourceIndex < newReals.Count && psRoutes.Count < 63)
+                                        {
+                                            psRoutes.Add(new RenderMethod.RenderMethodPostprocessBlock.RenderMethodRoutingInfoBlock
+                                            {
+                                                RegisterIndex = (short)rb.DestinationIndex,
+                                                FunctionIndex = (byte)ap.FunctionIndex,
+                                                SourceIndex = rb.SourceIndex
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (texRoutes.Count > 0 && newRoutingInfo.Count + texRoutes.Count <= 1023)
+                        {
+                            rmPass.Texture.Offset = (ushort)newRoutingInfo.Count;
+                            rmPass.Texture.Count = (ushort)texRoutes.Count;
+                            newRoutingInfo.AddRange(texRoutes);
+                        }
+                        if (vsRoutes.Count > 0 && newRoutingInfo.Count + vsRoutes.Count <= 1023)
+                        {
+                            rmPass.RealVertex.Offset = (ushort)newRoutingInfo.Count;
+                            rmPass.RealVertex.Count = (ushort)vsRoutes.Count;
+                            newRoutingInfo.AddRange(vsRoutes);
+                        }
+                        if (psRoutes.Count > 0 && newRoutingInfo.Count + psRoutes.Count <= 1023)
+                        {
+                            rmPass.RealPixel.Offset = (ushort)newRoutingInfo.Count;
+                            rmPass.RealPixel.Count = (ushort)psRoutes.Count;
+                            newRoutingInfo.AddRange(psRoutes);
+                        }
+
+                        newPasses.Add(rmPass);
+                    }
+                }
+
+                if (newRoutingInfo.Count > 0)
+                {
+                    sp.EntryPoints = newEntryPoints;
+                    sp.Passes = newPasses;
+                    sp.RoutingInfo = newRoutingInfo;
+                    // Validate TextureTransformOverlayIndices against sp.Functions
+                    foreach (var tc in sp.TextureConstants)
+                    {
+                        if (tc.TextureTransformOverlayIndices.Count > 0 &&
+                            tc.TextureTransformOverlayIndices.Offset + tc.TextureTransformOverlayIndices.Count > sp.Functions.Count)
+                        {
+                            tc.TextureTransformOverlayIndices = new TagBlockIndex();
+                        }
+                    }
+                }
+                else
+                {
+                    sp.EntryPoints?.Clear();
+                    sp.Passes?.Clear();
+                    sp.RoutingInfo?.Clear();
+                    sp.Functions?.Clear();
+                    foreach (var tc in sp.TextureConstants)
+                        tc.TextureTransformOverlayIndices = new TagBlockIndex();
+                }
+
                 // Remap BaseRenderMethod (rmdf) and any remaining StringIds/TagRefs on rm
                 rm.BaseRenderMethod = PortTagFromSource(mcc, mccStream, rm.BaseRenderMethod);
                 rm.Parameters?.Clear(); // Editor-only parameters block (stripped in retail maps)
@@ -3326,10 +3998,49 @@ namespace TagTool.Commands.Porting
                 // 3. Already exists in base destination map?
                 CachedTagGen3 overwriteDestSlot = null;
                 List<(int Width, int Height)> overwriteTargetDims = null;
+                bool isDestStrippedStub = false;
                 if (destTagIndex.TryGetValue(key, out var existingDest))
                 {
                     bool mccHasMoreSpriteContent = false;
-                    if (srcCache == mcc && groupStr == "bitm")
+                    if (destStrippedStubs.Contains(existingDest.Index) &&
+                        ((retailTagHasValidResources.TryGetValue(key, out bool hasHealthyDonor) && hasHealthyDonor) ||
+                         (srcCache == mcc && (groupStr == "mode" || groupStr == "pmdf" || groupStr == "bitm"))))
+                    {
+                        isDestStrippedStub = true;
+                        overwriteDestSlot = existingDest;
+                        if (srcCache == mcc)
+                            Console.WriteLine($"  [repair stripped base stub] {key} (slot {existingDest.Index} has invalid/stripped resource in base map)");
+                    }
+                    else if (srcCache == mcc && groupStr == "decs")
+                    {
+                        try
+                        {
+                            var mccDecsCheck = mcc.Deserialize<DecalSystem>(mccStream, (CachedTagGen3)srcTag);
+                            var dstDecsCheck = dest.Deserialize<DecalSystem>(destStream, existingDest);
+                            bool specDiff = false;
+                            if (mccDecsCheck?.Decal != null && dstDecsCheck?.Decal != null)
+                            {
+                                int cnt = Math.Min(mccDecsCheck.Decal.Count, dstDecsCheck.Decal.Count);
+                                for (int di = 0; di < cnt; di++)
+                                {
+                                    if (Math.Abs(dstDecsCheck.Decal[di].RuntimeSpecularMultiplier - mccDecsCheck.Decal[di].RuntimeSpecularMultiplier) > 0.01f)
+                                    {
+                                        dstDecsCheck.Decal[di].RuntimeSpecularMultiplier = mccDecsCheck.Decal[di].RuntimeSpecularMultiplier;
+                                        specDiff = true;
+                                    }
+                                }
+                            }
+                            if (specDiff)
+                            {
+                                portedByKey[key] = existingDest;
+                                pendingTagWrites.Add((existingDest, dstDecsCheck, new List<TagResourceReference>()));
+                                countReused++;
+                                return existingDest;
+                            }
+                        }
+                        catch { }
+                    }
+                    else if (srcCache == mcc && groupStr == "bitm")
                     {
                         try
                         {
@@ -3366,7 +4077,7 @@ namespace TagTool.Commands.Porting
                         }
                         catch { }
                     }
-                    if (!mccHasMoreSpriteContent)
+                    if (!mccHasMoreSpriteContent && !isDestStrippedStub)
                     {
                         portedByKey[key] = existingDest;
                         countReused++;
@@ -3398,7 +4109,7 @@ namespace TagTool.Commands.Porting
                     srcDonorIsStripped = isStripped || !hasValid;
                 }
 
-                if ((srcCache == mcc || srcDonorIsStripped) && overwriteDestSlot == null && retailTagDonor.TryGetValue(key, out var donorPath))
+                if ((srcCache == mcc || srcDonorIsStripped) && (overwriteDestSlot == null || isDestStrippedStub) && retailTagDonor.TryGetValue(key, out var donorPath))
                 {
                     bool donorValid = !retailTagHasValidResources.TryGetValue(key, out bool hasValidRes) || hasValidRes;
                     var donor = donorCaches[donorPath];
@@ -3455,8 +4166,10 @@ namespace TagTool.Commands.Porting
                     }
                 }
 
-                // 6. Allocate destination tag slot BEFORE recursing (or reuse existing slot when upgrading an MCC sprite-sheet bitmap in-place)
+                // 6. Allocate destination tag slot BEFORE recursing (or reuse existing slot when upgrading an MCC sprite-sheet bitmap or repairing a stripped base stub in-place)
                 var destTag = overwriteDestSlot ?? (CachedTagGen3)dest.TagCacheGen3.AllocateTag(srcTag.Group, srcTag.Name);
+                if (overwriteDestSlot != null)
+                    destStrippedStubs.Remove(overwriteDestSlot.Index);
                 portedByKey[key] = destTag;
                 destTagIndex[key] = destTag;
 
@@ -3473,7 +4186,27 @@ namespace TagTool.Commands.Porting
                         def = srcCache.Deserialize(srcStream, (CachedTagGen3)srcTag);
                         if (def is Sound donorSnd)
                             MergeDonorSoundIntoDestUgh(srcCache, srcStream, donorSnd);
+                        else if (def is DecalSystem donorDecs && donorDecs.Decal != null &&
+                                 mcc.TagCache.TryGetTag(key, out var mccDecsTag) && mccDecsTag != null)
+                        {
+                            // Retail campaign donors (e.g. 100_citadel water_icy_03/04, drip_icy_01..03) can have
+                            // RuntimeSpecularMultiplier = 1.0f (pure mirror G-buffer specular) when MCC sets 0.0f.
+                            // Sync MCC's RuntimeSpecularMultiplier so icy decals don't turn walls into chrome blotches!
+                            try
+                            {
+                                var mccDecs = mcc.Deserialize<DecalSystem>(mccStream, (CachedTagGen3)mccDecsTag);
+                                if (mccDecs?.Decal != null)
+                                {
+                                    int cnt = Math.Min(donorDecs.Decal.Count, mccDecs.Decal.Count);
+                                    for (int di = 0; di < cnt; di++)
+                                        donorDecs.Decal[di].RuntimeSpecularMultiplier = mccDecs.Decal[di].RuntimeSpecularMultiplier;
+                                }
+                            }
+                            catch { }
+                        }
                         RemapObjectGraph(srcCache, srcStream, def, false);
+                        if (def is ModelAnimationGraph donorJmad)
+                            SortAnimationGraphLookupTables(donorJmad);
                     }
                     finally
                     {
@@ -3534,6 +4267,7 @@ namespace TagTool.Commands.Porting
                                 grp.ResourceReference = ConvertMccAnimationResource(grp.ResourceReference);
                         }
                         RemapObjectGraph(mcc, mccStream, jmad, true);
+                        SortAnimationGraphLookupTables(jmad);
                     }
                     else if (mccDef is ParticleModel pmdf)
                     {
@@ -3607,7 +4341,7 @@ namespace TagTool.Commands.Porting
                         // Convert render geometry resources (if populated; note when lightmapped, sbsp.Geometry.Resource is empty and geometry lives in Lbsp)
                         if (sbsp.Geometry?.Resource != null)
                         {
-                            var r = ConvertMccRenderGeometryResource(sbsp.Geometry.Resource);
+                            var r = ConvertMccRenderGeometryResource(sbsp.Geometry.Resource, sbsp.Geometry);
                             TrackResource(r);
                             sbsp.Geometry.Resource = r;
                         }
@@ -3728,7 +4462,7 @@ namespace TagTool.Commands.Porting
                                 // Convert BSP/Lightmap RenderGeometry resource (this holds the BSP cluster/instance/water VBs & IBs!)
                                 if (lbsp.Geometry?.Resource != null)
                                 {
-                                    var r = ConvertMccRenderGeometryResource(lbsp.Geometry.Resource);
+                                    var r = ConvertMccRenderGeometryResource(lbsp.Geometry.Resource, lbsp.Geometry);
                                     TrackResource(r);
                                     lbsp.Geometry.Resource = r;
                                 }
@@ -4109,6 +4843,661 @@ namespace TagTool.Commands.Porting
                 }
             }
 
+            // Repair any remaining stripped base-map stub tags (e.g. icicle_06_inch.mode, shade.mode, flood_chips.pmdf,
+            // snow decals) that exist in the source MCC map, so reused base container tags (scen/hlmt/vehi/effe)
+            // never dereference a NULL/Invalid TagResource at runtime!
+            int repairedBaseStubs = 0;
+            foreach (int stubIdx in destStrippedStubs.ToList())
+            {
+                var stubTag = dest.TagCacheGen3.Instances[stubIdx];
+                if (stubTag == null || string.IsNullOrEmpty(stubTag.Name)) continue;
+                string stubKey = $"{stubTag.Name}.{stubTag.Group.Tag}";
+                if (portedByKey.ContainsKey(stubKey)) continue;
+                if (!mcc.TagCache.TryGetTag(stubKey, out var mccStubTag) || mccStubTag == null) continue;
+                bool hasHealthyDonor = retailTagHasValidResources.TryGetValue(stubKey, out bool hd) && hd;
+                string sg = stubTag.Group.Tag.ToString();
+                if (!hasHealthyDonor && sg != "mode" && sg != "pmdf" && sg != "bitm") continue;
+                if (!hasHealthyDonor && sg == "bitm")
+                {
+                    try
+                    {
+                        var checkBm = mcc.Deserialize<Bitmap>(mccStream, (CachedTagGen3)mccStubTag);
+                        if (checkBm?.Images == null || checkBm.Images.Count == 0 || checkBm.HardwareTextures == null || checkBm.HardwareTextures.Count == 0)
+                            continue;
+                    }
+                    catch { continue; }
+                }
+                PortTagFromSource(mcc, mccStream, mccStubTag);
+                repairedBaseStubs++;
+            }
+            if (repairedBaseStubs > 0)
+                Console.WriteLine($"  Repaired {repairedBaseStubs} stripped base-map stub tag(s) in-place.");
+
+            // Upgrade player biped animation graphs (masterchief / elite / dervish) when the base retail 360 map
+            // (e.g. chill.map) is missing vehicle seat modes required by vehicles on this map (Warthog, Scorpion,
+            // Wraith, Chopper, Prowler/Mauler, Elephant/Behemoth, Spectre, etc.). Halo 3's unit_can_enter_seat()
+            // rejects entering ANY vehicle seat whose Label is absent from the player biped's jmad.Modes!
+            {
+                var pendingDefsByTagIdx = new Dictionary<int, object>();
+                foreach (var pw in pendingTagWrites)
+                    if (pw.Tag != null && pw.Definition != null)
+                        pendingDefsByTagIdx[pw.Tag.Index] = pw.Definition;
+
+                // Collect every Vehicle tag reachable from Scenario palettes, Forge palettes, mulg, and ported tags
+                var reachableVehiTags = new HashSet<int>();
+                var vehiQueue = new Queue<CachedTag>();
+                void EnqueueVehi(CachedTag t)
+                {
+                    if (t != null && t.Group.Tag.ToString() == "vehi" && reachableVehiTags.Add(t.Index))
+                        vehiQueue.Enqueue(t);
+                }
+                if (mccScnr.VehiclePalette != null)
+                    foreach (var p in mccScnr.VehiclePalette) EnqueueVehi(p?.Object);
+                if (mccScnr.SandboxVehicles != null)
+                    foreach (var p in mccScnr.SandboxVehicles) EnqueueVehi(p?.Object);
+                foreach (var pw in pendingTagWrites)
+                    if (pw.Tag != null && pw.Tag.Group.Tag.ToString() == "vehi") EnqueueVehi(pw.Tag);
+                if (dest.TagCacheGen3.TryGetTag(@"multiplayer\multiplayer_globals.mulg", out var checkMulgTag) && checkMulgTag != null)
+                {
+                    try
+                    {
+                        var checkMulg = pendingDefsByTagIdx.TryGetValue(checkMulgTag.Index, out var pm)
+                            ? pm as MultiplayerGlobals
+                            : dest.Deserialize<MultiplayerGlobals>(destStream, (CachedTagGen3)checkMulgTag);
+                        if (checkMulg?.Universal != null)
+                            foreach (var u in checkMulg.Universal)
+                                if (u?.GameVariantVehicles != null)
+                                    foreach (var gv in u.GameVariantVehicles) EnqueueVehi(gv?.Vehicle);
+                    }
+                    catch { }
+                }
+
+                var requiredSeatLabels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                while (vehiQueue.Count > 0)
+                {
+                    var vt = vehiQueue.Dequeue();
+                    Vehicle vDef = null;
+                    try
+                    {
+                        vDef = pendingDefsByTagIdx.TryGetValue(vt.Index, out var pv)
+                            ? pv as Vehicle
+                            : dest.Deserialize<Vehicle>(destStream, (CachedTagGen3)vt);
+                    }
+                    catch { }
+                    if (vDef == null) continue;
+                    if (vDef.Seats != null)
+                    {
+                        foreach (var seat in vDef.Seats)
+                        {
+                            if (seat.Flags.HasFlag(Unit.UnitSeatFlags.InvalidForPlayer)) continue;
+                            string lbl = dest.StringTable.GetString(seat.Label);
+                            if (!string.IsNullOrEmpty(lbl)) requiredSeatLabels.Add(lbl);
+                        }
+                    }
+                    if (vDef.Attachments != null)
+                        foreach (var att in vDef.Attachments) EnqueueVehi(att?.Type);
+                    if (vDef.Model != null)
+                    {
+                        try
+                        {
+                            var hlmt = pendingDefsByTagIdx.TryGetValue(vDef.Model.Index, out var ph)
+                                ? ph as Model
+                                : dest.Deserialize<Model>(destStream, (CachedTagGen3)vDef.Model);
+                            if (hlmt?.Variants != null)
+                                foreach (var vr in hlmt.Variants)
+                                    if (vr?.Objects != null)
+                                        foreach (var vo in vr.Objects) EnqueueVehi(vo?.ChildObject);
+                        }
+                        catch { }
+                    }
+                }
+
+                const string mcJmadKey = @"objects\characters\masterchief\masterchief.jmad";
+                const string elJmadKey = @"objects\characters\elite\elite.jmad";
+                const string dvJmadKey = @"objects\characters\dervish\dervish.jmad";
+
+                if (requiredSeatLabels.Count > 0 &&
+                    destTagIndex.TryGetValue(mcJmadKey, out var destMcJmadTag) &&
+                    destTagIndex.TryGetValue(elJmadKey, out var destElJmadTag) &&
+                    destTagIndex.TryGetValue(dvJmadKey, out var destDvJmadTag) &&
+                    !pendingDefsByTagIdx.ContainsKey(destMcJmadTag.Index) &&
+                    !pendingDefsByTagIdx.ContainsKey(destElJmadTag.Index) &&
+                    !pendingDefsByTagIdx.ContainsKey(destDvJmadTag.Index))
+                {
+                    var baseMcJmad = dest.Deserialize<ModelAnimationGraph>(destStream, destMcJmadTag);
+                    var baseMcModeNames = new HashSet<string>(
+                        baseMcJmad.Modes?.Select(m => dest.StringTable.GetString(m.Name) ?? "") ?? Enumerable.Empty<string>(),
+                        StringComparer.OrdinalIgnoreCase);
+
+                    var missingSeatLabels = requiredSeatLabels.Where(l => !baseMcModeNames.Contains(l)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    if (missingSeatLabels.Count > 0)
+                    {
+                        // Pick the retail 360 multiplayer donor map (e.g. shrine.map) whose masterchief/elite/dervish
+                        // jmads cover the most missing vehicle seat modes while keeping all MP weapon animations intact.
+                        GameCacheGen3 bestMpDonor = null;
+                        int bestCovered = 0, bestModeCount = 0;
+                        foreach (var kv in donorCaches)
+                        {
+                            string mapFile = Path.GetFileNameWithoutExtension(kv.Key);
+                            // Skip campaign maps (005_intro .. 130_epilogue) so MP weapon/gametype anims are preserved
+                            if (mapFile.Length >= 4 && char.IsDigit(mapFile[0]) && char.IsDigit(mapFile[1]) && char.IsDigit(mapFile[2]) && mapFile[3] == '_')
+                                continue;
+                            var dc = kv.Value;
+                            if (!dc.TagCache.TryGetTag(mcJmadKey, out var dMc) || dMc == null) continue;
+                            if (!dc.TagCache.TryGetTag(elJmadKey, out var dEl) || dEl == null) continue;
+                            if (!dc.TagCache.TryGetTag(dvJmadKey, out var dDv) || dDv == null) continue;
+                            if (donorValidResourceTags.TryGetValue(dc, out var vr) &&
+                                (!vr.Contains(dMc.Index) || !vr.Contains(dEl.Index) || !vr.Contains(dDv.Index)))
+                                continue;
+                            try
+                            {
+                                var ds = GetDonorStream(kv.Key);
+                                var dm = dc.Deserialize<ModelAnimationGraph>(ds, (CachedTagGen3)dMc);
+                                if (dm?.Modes == null || dm.SkeletonNodes?.Count != baseMcJmad.SkeletonNodes?.Count) continue;
+                                int covered = 0;
+                                foreach (var m in dm.Modes)
+                                {
+                                    string mn = dc.StringTable.GetString(m.Name) ?? "";
+                                    if (missingSeatLabels.Contains(mn)) covered++;
+                                }
+                                if (covered > bestCovered || (covered == bestCovered && covered > 0 && dm.Modes.Count > bestModeCount))
+                                {
+                                    bestCovered = covered;
+                                    bestModeCount = dm.Modes.Count;
+                                    bestMpDonor = dc;
+                                }
+                            }
+                            catch { }
+                        }
+
+                        if (bestMpDonor != null && bestCovered > 0)
+                        {
+                            var donorStream = GetDonorStream(bestMpDonor.CacheFile.FullName);
+                            Console.WriteLine($"  Upgrading player biped jmads from {Path.GetFileName(bestMpDonor.CacheFile.FullName)} (+{bestCovered} missing vehicle seat modes, preserving base modes)...");
+
+                            // Helper: merge any Mode present in baseJmad (already in dest's StringId/Resource space,
+                            // e.g. shade_d from chill.map) that is missing from upgradedJmad.
+                            Dictionary<int, int> MergeMissingBaseModes(
+                                ModelAnimationGraph upgradedJmad,
+                                ModelAnimationGraph baseJmad,
+                                Dictionary<int, int> parentGraph0AnimRemap)
+                            {
+                                var animRemap = new Dictionary<int, int>();
+                                if (upgradedJmad?.Modes == null || baseJmad?.Modes == null) return animRemap;
+                                if (upgradedJmad.SkeletonNodes?.Count != baseJmad.SkeletonNodes?.Count) return animRemap;
+
+                                var existingModes = new HashSet<string>(
+                                    upgradedJmad.Modes.Select(m => dest.StringTable.GetString(m.Name) ?? ""),
+                                    StringComparer.OrdinalIgnoreCase);
+
+                                var rgRemap = new Dictionary<int, int>();
+                                short CopyBaseAnim(short oldIdx)
+                                {
+                                    if (oldIdx < 0 || baseJmad.Animations == null || oldIdx >= baseJmad.Animations.Count) return oldIdx;
+                                    if (animRemap.TryGetValue(oldIdx, out int mapped)) return (short)mapped;
+                                    var anim = baseJmad.Animations[oldIdx];
+                                    int newIdx = upgradedJmad.Animations.Count;
+                                    animRemap[oldIdx] = newIdx;
+                                    upgradedJmad.Animations.Add(anim);
+
+                                    if (anim.AnimationData != null)
+                                    {
+                                        short oldRg = anim.AnimationData.ResourceGroupIndex;
+                                        if (oldRg >= 0 && baseJmad.ResourceGroups != null && oldRg < baseJmad.ResourceGroups.Count)
+                                        {
+                                            if (!rgRemap.TryGetValue(oldRg, out int newRg))
+                                            {
+                                                newRg = upgradedJmad.ResourceGroups.Count;
+                                                rgRemap[oldRg] = newRg;
+                                                upgradedJmad.ResourceGroups.Add(baseJmad.ResourceGroups[oldRg]);
+                                            }
+                                            anim.AnimationData.ResourceGroupIndex = (short)newRg;
+                                        }
+                                        if (anim.AnimationData.BlendScreen >= 0 && baseJmad.BlendScreens != null && anim.AnimationData.BlendScreen < baseJmad.BlendScreens.Count)
+                                        {
+                                            var bbs = baseJmad.BlendScreens[anim.AnimationData.BlendScreen];
+                                            int foundBs = upgradedJmad.BlendScreens.FindIndex(x => x.Label == bbs.Label);
+                                            if (foundBs < 0)
+                                            {
+                                                foundBs = upgradedJmad.BlendScreens.Count;
+                                                upgradedJmad.BlendScreens.Add(bbs);
+                                            }
+                                            anim.AnimationData.BlendScreen = (sbyte)foundBs;
+                                        }
+                                        if (anim.AnimationData.SoundEvents != null && baseJmad.SoundReferences != null)
+                                        {
+                                            foreach (var se in anim.AnimationData.SoundEvents)
+                                            {
+                                                if (se.Sound < 0 || se.Sound >= baseJmad.SoundReferences.Count) continue;
+                                                var sr = baseJmad.SoundReferences[se.Sound];
+                                                int idx = upgradedJmad.SoundReferences.FindIndex(x => x.Reference?.Index == sr.Reference?.Index && x.Flags == sr.Flags);
+                                                if (idx < 0)
+                                                {
+                                                    idx = upgradedJmad.SoundReferences.Count;
+                                                    upgradedJmad.SoundReferences.Add(sr);
+                                                }
+                                                se.Sound = (short)idx;
+                                            }
+                                        }
+                                        if (anim.AnimationData.EffectEvents != null && baseJmad.EffectReferences != null)
+                                        {
+                                            foreach (var ee in anim.AnimationData.EffectEvents)
+                                            {
+                                                if (ee.Effect < 0 || ee.Effect >= baseJmad.EffectReferences.Count) continue;
+                                                var er = baseJmad.EffectReferences[ee.Effect];
+                                                int idx = upgradedJmad.EffectReferences.FindIndex(x => x.Reference?.Index == er.Reference?.Index && x.Flags == er.Flags);
+                                                if (idx < 0)
+                                                {
+                                                    idx = upgradedJmad.EffectReferences.Count;
+                                                    upgradedJmad.EffectReferences.Add(er);
+                                                }
+                                                ee.Effect = (short)idx;
+                                            }
+                                        }
+                                        if (anim.AnimationData.ParentAnimation >= 0)
+                                            anim.AnimationData.ParentAnimation = CopyBaseAnim(anim.AnimationData.ParentAnimation);
+                                        if (anim.AnimationData.NextAnimation >= 0)
+                                            anim.AnimationData.NextAnimation = CopyBaseAnim(anim.AnimationData.NextAnimation);
+                                    }
+                                    return (short)newIdx;
+                                }
+
+                                bool RemapEntry(short graphIdx, ref short animIdx)
+                                {
+                                    if (animIdx < 0) return true;
+                                    if (graphIdx == -1) { animIdx = CopyBaseAnim(animIdx); return true; }
+                                    if (graphIdx == 0 && parentGraph0AnimRemap != null && parentGraph0AnimRemap.TryGetValue(animIdx, out int mapped))
+                                    {
+                                        animIdx = (short)mapped;
+                                        return true;
+                                    }
+                                    return false;
+                                }
+
+                                foreach (var bm in baseJmad.Modes)
+                                {
+                                    string mn = dest.StringTable.GetString(bm.Name) ?? "";
+                                    if (string.IsNullOrEmpty(mn) || existingModes.Contains(mn)) continue;
+                                    bool ok = true;
+                                    if (bm.WeaponClass != null)
+                                    {
+                                        foreach (var wc in bm.WeaponClass)
+                                        {
+                                            if (wc?.WeaponType == null) continue;
+                                            foreach (var wt in wc.WeaponType)
+                                            {
+                                                var set = wt?.Set;
+                                                if (set == null) continue;
+                                                if (set.Actions != null)
+                                                    foreach (var a in set.Actions) { short ai = a.Animation; if (!RemapEntry(a.GraphIndex, ref ai)) ok = false; a.Animation = ai; }
+                                                if (set.Overlays != null)
+                                                    foreach (var a in set.Overlays) { short ai = a.Animation; if (!RemapEntry(a.GraphIndex, ref ai)) ok = false; a.Animation = ai; }
+                                                if (set.DeathAndDamage != null)
+                                                    foreach (var dd in set.DeathAndDamage)
+                                                        if (dd?.Directions != null)
+                                                            foreach (var dir in dd.Directions)
+                                                                if (dir?.Regions != null)
+                                                                    foreach (var reg in dir.Regions) { short ai = reg.Animation; if (!RemapEntry(reg.GraphIndex, ref ai)) ok = false; reg.Animation = ai; }
+                                                if (set.Transitions != null)
+                                                    foreach (var tr in set.Transitions)
+                                                        if (tr?.Destinations != null)
+                                                            foreach (var dst in tr.Destinations) { short ai = dst.Animation; if (!RemapEntry(dst.GraphIndex, ref ai)) ok = false; dst.Animation = ai; }
+                                            }
+                                        }
+                                    }
+                                    if (ok)
+                                    {
+                                        upgradedJmad.Modes.Add(bm);
+                                        existingModes.Add(mn);
+                                    }
+                                }
+                                return animRemap;
+                            }
+
+                            Dictionary<int, int> UpgradePlayerJmad(string jKey, CachedTagGen3 destJTag, Dictionary<int, int> parentAnimRemap)
+                            {
+                                var baseJ = dest.Deserialize<ModelAnimationGraph>(destStream, destJTag);
+                                bestMpDonor.TagCache.TryGetTag(jKey, out var donorJTag);
+                                var owned = new List<TagResourceReference>();
+                                activeOwnerResources.Push(owned);
+                                ModelAnimationGraph upgraded;
+                                try
+                                {
+                                    upgraded = bestMpDonor.Deserialize<ModelAnimationGraph>(donorStream, (CachedTagGen3)donorJTag);
+                                    RemapObjectGraph(bestMpDonor, donorStream, upgraded, false);
+                                }
+                                finally
+                                {
+                                    activeOwnerResources.Pop();
+                                }
+                                var animRemap = MergeMissingBaseModes(upgraded, baseJ, parentAnimRemap);
+                                SortAnimationGraphLookupTables(upgraded);
+                                portedByKey[jKey] = destJTag;
+                                pendingTagWrites.Add((destJTag, upgraded, owned));
+                                return animRemap;
+                            }
+
+                            // Upgrade elite.jmad first so dervish.jmad can remap inherited base-map modes (e.g. shade_d)!
+                            var eliteAnimRemap = UpgradePlayerJmad(elJmadKey, destElJmadTag, null);
+                            UpgradePlayerJmad(dvJmadKey, destDvJmadTag, eliteAnimRemap);
+                            UpgradePlayerJmad(mcJmadKey, destMcJmadTag, null);
+                        }
+                    }
+                }
+
+                // =========================================================================
+                // UPGRADE SHARED SHADERS (glvs / glps / rmt2) FROM RETAIL 360 DONORS:
+                // 2007 disc-1 base maps (e.g. chill.map) only compile the glvs/glps/rmt2
+                // permutations used on that disc-1 map. For example, chill.map's
+                // shaders\terrain_shared_vertex_shaders.glvs has 24 shaders and is MISSING
+                // all 9 PRT vertex shaders (ep6/ep7/ep8 for World/Rigid/Skinned) that Bungie
+                // added in DLC maps (e.g. sandbox.map / chillout.map, 33 shaders). When a
+                // DLC Forge object using a terrain shader + Ambient/Linear/Quadratic PRT
+                // (e.g. sand_slant_cube with stone_box_objects.rmtr) renders, ep1 (albedo)
+                // succeeds while ep6 (static_prt_ambient) fails glvs lookup (-1) and skips
+                // the lighting pass, leaving flat unlit full-bright albedo pixels on screen!
+                // Union-merge every missing compiled shader slot across all retail 360 donors.
+                // =========================================================================
+                {
+                    var pendingMap = new Dictionary<int, int>();
+                    for (int pi = 0; pi < pendingTagWrites.Count; pi++)
+                        if (pendingTagWrites[pi].Tag != null)
+                            pendingMap[pendingTagWrites[pi].Tag.Index] = pi;
+
+                    int glvsUpgraded = 0, glvsShadersAdded = 0;
+                    foreach (var destGlvsObj in dest.TagCache.TagTable)
+                    {
+                        if (destGlvsObj == null || destGlvsObj.Group.Tag != "glvs" || string.IsNullOrEmpty(destGlvsObj.Name))
+                            continue;
+                        var destGlvsTag = (CachedTagGen3)destGlvsObj;
+                        string gKey = $"{destGlvsTag.Name}.glvs";
+                        GlobalVertexShader destGlvs;
+                        bool wasPending = pendingMap.TryGetValue(destGlvsTag.Index, out int pendIdx) &&
+                                          pendingTagWrites[pendIdx].Definition is GlobalVertexShader;
+                        if (wasPending)
+                            destGlvs = (GlobalVertexShader)pendingTagWrites[pendIdx].Definition;
+                        else
+                        {
+                            try { destGlvs = dest.Deserialize<GlobalVertexShader>(destStream, destGlvsTag); }
+                            catch { continue; }
+                        }
+                        if (destGlvs?.VertexTypes == null || destGlvs.CompiledShaders == null) continue;
+
+                        int addedForThisTag = 0;
+                        foreach (var kv in donorCaches)
+                        {
+                            var donor = kv.Value;
+                            if (!donor.TagCache.TryGetTag(gKey, out var donorGlvsObj) || donorGlvsObj == null) continue;
+                            GlobalVertexShader donorGlvs;
+                            var dStream = GetDonorStream(kv.Key);
+                            try { donorGlvs = donor.Deserialize<GlobalVertexShader>(dStream, (CachedTagGen3)donorGlvsObj); }
+                            catch { continue; }
+                            if (donorGlvs?.VertexTypes == null || donorGlvs.CompiledShaders == null) continue;
+
+                            var shaderRemap = new Dictionary<int, int>();
+                            int ImportDonorVs(int donorIdx)
+                            {
+                                if (donorIdx < 0 || donorIdx >= donorGlvs.CompiledShaders.Count) return -1;
+                                if (shaderRemap.TryGetValue(donorIdx, out int mapped)) return mapped;
+                                var shader = donorGlvs.CompiledShaders[donorIdx];
+                                RemapObjectGraph(donor, dStream, shader, false);
+                                int newIdx = destGlvs.CompiledShaders.Count;
+                                destGlvs.CompiledShaders.Add(shader);
+                                shaderRemap[donorIdx] = newIdx;
+                                addedForThisTag++;
+                                return newIdx;
+                            }
+
+                            while (destGlvs.VertexTypes.Count < donorGlvs.VertexTypes.Count)
+                                destGlvs.VertexTypes.Add(new GlobalVertexShader.VertexTypeShaders { EntryPoints = new List<GlobalVertexShader.VertexTypeShaders.GlobalShaderEntryPointBlock>() });
+
+                            for (int vt = 0; vt < donorGlvs.VertexTypes.Count; vt++)
+                            {
+                                var dEps = donorGlvs.VertexTypes[vt].EntryPoints;
+                                var tEps = destGlvs.VertexTypes[vt].EntryPoints;
+                                if (dEps == null || tEps == null) continue;
+                                while (tEps.Count < dEps.Count)
+                                    tEps.Add(new GlobalVertexShader.VertexTypeShaders.GlobalShaderEntryPointBlock { ShaderIndex = -1, CategoryDependency = new List<GlobalVertexShader.VertexTypeShaders.GlobalShaderEntryPointBlock.CategoryDependencyBlock>() });
+
+                                for (int ep = 0; ep < dEps.Count; ep++)
+                                {
+                                    var dEp = dEps[ep];
+                                    var tEp = tEps[ep];
+                                    if (tEp.ShaderIndex < 0 && dEp.ShaderIndex >= 0)
+                                        tEp.ShaderIndex = ImportDonorVs(dEp.ShaderIndex);
+
+                                    if (dEp.CategoryDependency != null && dEp.CategoryDependency.Count > 0)
+                                    {
+                                        if (tEp.CategoryDependency == null)
+                                            tEp.CategoryDependency = new List<GlobalVertexShader.VertexTypeShaders.GlobalShaderEntryPointBlock.CategoryDependencyBlock>();
+                                        foreach (var dCat in dEp.CategoryDependency)
+                                        {
+                                            var tCat = tEp.CategoryDependency.FirstOrDefault(c => c.DefinitionCategoryIndex == dCat.DefinitionCategoryIndex);
+                                            if (tCat == null)
+                                            {
+                                                tCat = new GlobalVertexShader.VertexTypeShaders.GlobalShaderEntryPointBlock.CategoryDependencyBlock
+                                                {
+                                                    DefinitionCategoryIndex = dCat.DefinitionCategoryIndex,
+                                                    OptionDependency = new List<GlobalVertexShader.VertexTypeShaders.GlobalShaderEntryPointBlock.CategoryDependencyBlock.GlobalShaderOptionDependency>()
+                                                };
+                                                tEp.CategoryDependency.Add(tCat);
+                                            }
+                                            if (dCat.OptionDependency != null)
+                                            {
+                                                while (tCat.OptionDependency.Count < dCat.OptionDependency.Count)
+                                                    tCat.OptionDependency.Add(new GlobalVertexShader.VertexTypeShaders.GlobalShaderEntryPointBlock.CategoryDependencyBlock.GlobalShaderOptionDependency { CompiledShaderIndex = -1 });
+                                                for (int oi = 0; oi < dCat.OptionDependency.Count; oi++)
+                                                {
+                                                    if (tCat.OptionDependency[oi].CompiledShaderIndex < 0 && dCat.OptionDependency[oi].CompiledShaderIndex >= 0)
+                                                        tCat.OptionDependency[oi].CompiledShaderIndex = ImportDonorVs(dCat.OptionDependency[oi].CompiledShaderIndex);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (addedForThisTag > 0)
+                        {
+                            glvsUpgraded++;
+                            glvsShadersAdded += addedForThisTag;
+                            if (!wasPending)
+                            {
+                                pendingMap[destGlvsTag.Index] = pendingTagWrites.Count;
+                                pendingTagWrites.Add((destGlvsTag, destGlvs, new List<TagResourceReference>()));
+                            }
+                            Console.WriteLine($"  Upgraded {gKey} (+{addedForThisTag} missing compiled vertex shaders -> {destGlvs.CompiledShaders.Count} total).");
+                        }
+                    }
+
+                    int glpsUpgraded = 0, glpsShadersAdded = 0;
+                    foreach (var destGlpsObj in dest.TagCache.TagTable)
+                    {
+                        if (destGlpsObj == null || destGlpsObj.Group.Tag != "glps" || string.IsNullOrEmpty(destGlpsObj.Name))
+                            continue;
+                        var destGlpsTag = (CachedTagGen3)destGlpsObj;
+                        string gKey = $"{destGlpsTag.Name}.glps";
+                        GlobalPixelShader destGlps;
+                        bool wasPending = pendingMap.TryGetValue(destGlpsTag.Index, out int pendIdx) &&
+                                          pendingTagWrites[pendIdx].Definition is GlobalPixelShader;
+                        if (wasPending)
+                            destGlps = (GlobalPixelShader)pendingTagWrites[pendIdx].Definition;
+                        else
+                        {
+                            try { destGlps = dest.Deserialize<GlobalPixelShader>(destStream, destGlpsTag); }
+                            catch { continue; }
+                        }
+                        if (destGlps?.EntryPoints == null || destGlps.CompiledShaders == null) continue;
+
+                        int addedForThisTag = 0;
+                        foreach (var kv in donorCaches)
+                        {
+                            var donor = kv.Value;
+                            if (!donor.TagCache.TryGetTag(gKey, out var donorGlpsObj) || donorGlpsObj == null) continue;
+                            GlobalPixelShader donorGlps;
+                            var dStream = GetDonorStream(kv.Key);
+                            try { donorGlps = donor.Deserialize<GlobalPixelShader>(dStream, (CachedTagGen3)donorGlpsObj); }
+                            catch { continue; }
+                            if (donorGlps?.EntryPoints == null || donorGlps.CompiledShaders == null) continue;
+
+                            var shaderRemap = new Dictionary<int, int>();
+                            int ImportDonorPs(int donorIdx)
+                            {
+                                if (donorIdx < 0 || donorIdx >= donorGlps.CompiledShaders.Count) return -1;
+                                if (shaderRemap.TryGetValue(donorIdx, out int mapped)) return mapped;
+                                var shader = donorGlps.CompiledShaders[donorIdx];
+                                RemapObjectGraph(donor, dStream, shader, false);
+                                int newIdx = destGlps.CompiledShaders.Count;
+                                destGlps.CompiledShaders.Add(shader);
+                                shaderRemap[donorIdx] = newIdx;
+                                addedForThisTag++;
+                                return newIdx;
+                            }
+
+                            while (destGlps.EntryPoints.Count < donorGlps.EntryPoints.Count)
+                                destGlps.EntryPoints.Add(new GlobalPixelShader.EntryPointBlock { DefaultCompiledShaderIndex = -1, CategoryDependency = new List<GlobalPixelShader.EntryPointBlock.CategoryDependencyBlock>() });
+
+                            for (int ep = 0; ep < donorGlps.EntryPoints.Count; ep++)
+                            {
+                                var dEp = donorGlps.EntryPoints[ep];
+                                var tEp = destGlps.EntryPoints[ep];
+                                if (tEp.DefaultCompiledShaderIndex < 0 && dEp.DefaultCompiledShaderIndex >= 0)
+                                    tEp.DefaultCompiledShaderIndex = ImportDonorPs(dEp.DefaultCompiledShaderIndex);
+
+                                if (dEp.CategoryDependency != null && dEp.CategoryDependency.Count > 0)
+                                {
+                                    if (tEp.CategoryDependency == null)
+                                        tEp.CategoryDependency = new List<GlobalPixelShader.EntryPointBlock.CategoryDependencyBlock>();
+                                    foreach (var dCat in dEp.CategoryDependency)
+                                    {
+                                        var tCat = tEp.CategoryDependency.FirstOrDefault(c => c.DefinitionCategoryIndex == dCat.DefinitionCategoryIndex);
+                                        if (tCat == null)
+                                        {
+                                            tCat = new GlobalPixelShader.EntryPointBlock.CategoryDependencyBlock
+                                            {
+                                                DefinitionCategoryIndex = dCat.DefinitionCategoryIndex,
+                                                OptionDependency = new List<GlobalPixelShader.EntryPointBlock.CategoryDependencyBlock.GlobalShaderOptionDependency>()
+                                            };
+                                            tEp.CategoryDependency.Add(tCat);
+                                        }
+                                        if (dCat.OptionDependency != null)
+                                        {
+                                            while (tCat.OptionDependency.Count < dCat.OptionDependency.Count)
+                                                tCat.OptionDependency.Add(new GlobalPixelShader.EntryPointBlock.CategoryDependencyBlock.GlobalShaderOptionDependency { CompiledShaderIndex = -1 });
+                                            for (int oi = 0; oi < dCat.OptionDependency.Count; oi++)
+                                            {
+                                                if (tCat.OptionDependency[oi].CompiledShaderIndex < 0 && dCat.OptionDependency[oi].CompiledShaderIndex >= 0)
+                                                    tCat.OptionDependency[oi].CompiledShaderIndex = ImportDonorPs(dCat.OptionDependency[oi].CompiledShaderIndex);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (addedForThisTag > 0)
+                        {
+                            glpsUpgraded++;
+                            glpsShadersAdded += addedForThisTag;
+                            if (!wasPending)
+                            {
+                                pendingMap[destGlpsTag.Index] = pendingTagWrites.Count;
+                                pendingTagWrites.Add((destGlpsTag, destGlps, new List<TagResourceReference>()));
+                            }
+                            Console.WriteLine($"  Upgraded {gKey} (+{addedForThisTag} missing compiled pixel shaders -> {destGlps.CompiledShaders.Count} total).");
+                        }
+                    }
+
+                    // Also upgrade any rmt2 whose ValidEntryPoints mask is a strict subset of a retail 360 donor's rmt2
+                    int rmt2Upgraded = 0;
+                    foreach (var destRmt2Obj in dest.TagCache.TagTable.ToList())
+                    {
+                        if (destRmt2Obj == null || destRmt2Obj.Group.Tag != "rmt2" || string.IsNullOrEmpty(destRmt2Obj.Name))
+                            continue;
+                        var destRmt2Tag = (CachedTagGen3)destRmt2Obj;
+                        string rKey = $"{destRmt2Tag.Name}.rmt2";
+                        RenderMethodTemplate destRmt2;
+                        bool wasPending = pendingMap.TryGetValue(destRmt2Tag.Index, out int pendIdx) &&
+                                          pendingTagWrites[pendIdx].Definition is RenderMethodTemplate;
+                        if (wasPending)
+                            destRmt2 = (RenderMethodTemplate)pendingTagWrites[pendIdx].Definition;
+                        else
+                        {
+                            try { destRmt2 = dest.Deserialize<RenderMethodTemplate>(destStream, destRmt2Tag); }
+                            catch { continue; }
+                        }
+                        if (destRmt2 == null) continue;
+                        uint curMask = (uint)destRmt2.ValidEntryPoints;
+
+                        GameCacheGen3 bestDonor = null;
+                        CachedTagGen3 bestDonorTag = null;
+                        uint bestMask = curMask;
+                        foreach (var kv in donorCaches)
+                        {
+                            var donor = kv.Value;
+                            if (!donor.TagCache.TryGetTag(rKey, out var dTagObj) || dTagObj == null) continue;
+                            try
+                            {
+                                var dRmt2 = donor.Deserialize<RenderMethodTemplate>(GetDonorStream(kv.Key), (CachedTagGen3)dTagObj);
+                                uint dMask = (uint)dRmt2.ValidEntryPoints;
+                                // Require strict superset of bestMask
+                                if ((dMask & ~bestMask) != 0 && (bestMask & ~dMask) == 0)
+                                {
+                                    bestMask = dMask;
+                                    bestDonor = donor;
+                                    bestDonorTag = (CachedTagGen3)dTagObj;
+                                }
+                            }
+                            catch { }
+                        }
+                        if (bestDonor != null && bestDonorTag != null)
+                        {
+                            var dStream = GetDonorStream(bestDonor.CacheFile.FullName);
+                            var upRmt2 = bestDonor.Deserialize<RenderMethodTemplate>(dStream, bestDonorTag);
+                            // Also upgrade its pixl & vtsh in-place so entry points match upRmt2
+                            if (upRmt2.PixelShader != null && destRmt2.PixelShader != null)
+                            {
+                                var upPixl = bestDonor.Deserialize<PixelShader>(dStream, (CachedTagGen3)upRmt2.PixelShader);
+                                RemapObjectGraph(bestDonor, dStream, upPixl, false);
+                                var dPixlTag = (CachedTagGen3)destRmt2.PixelShader;
+                                if (pendingMap.TryGetValue(dPixlTag.Index, out int pIdx))
+                                    pendingTagWrites[pIdx] = (dPixlTag, upPixl, pendingTagWrites[pIdx].OwnedResources);
+                                else
+                                {
+                                    pendingMap[dPixlTag.Index] = pendingTagWrites.Count;
+                                    pendingTagWrites.Add((dPixlTag, upPixl, new List<TagResourceReference>()));
+                                }
+                            }
+                            if (upRmt2.VertexShader != null && destRmt2.VertexShader != null)
+                            {
+                                var upVtsh = bestDonor.Deserialize<VertexShader>(dStream, (CachedTagGen3)upRmt2.VertexShader);
+                                RemapObjectGraph(bestDonor, dStream, upVtsh, false);
+                                var dVtshTag = (CachedTagGen3)destRmt2.VertexShader;
+                                if (pendingMap.TryGetValue(dVtshTag.Index, out int vIdx))
+                                    pendingTagWrites[vIdx] = (dVtshTag, upVtsh, pendingTagWrites[vIdx].OwnedResources);
+                                else
+                                {
+                                    pendingMap[dVtshTag.Index] = pendingTagWrites.Count;
+                                    pendingTagWrites.Add((dVtshTag, upVtsh, new List<TagResourceReference>()));
+                                }
+                            }
+                            RemapObjectGraph(bestDonor, dStream, upRmt2, false);
+                            if (wasPending)
+                                pendingTagWrites[pendIdx] = (destRmt2Tag, upRmt2, pendingTagWrites[pendIdx].OwnedResources);
+                            else
+                            {
+                                pendingMap[destRmt2Tag.Index] = pendingTagWrites.Count;
+                                pendingTagWrites.Add((destRmt2Tag, upRmt2, new List<TagResourceReference>()));
+                            }
+                            rmt2Upgraded++;
+                        }
+                    }
+                    if (rmt2Upgraded > 0)
+                        Console.WriteLine($"  Upgraded {rmt2Upgraded} rmt2 shader templates with missing entry points from retail 360 donors.");
+                }
+            }
+
             Console.WriteLine($"  Porting stats: {countReused} reused from base, {countDonor} copied from retail 360 donors, {countConverted} converted from MCC, {countFallback} MCC fallbacks.");
 
             // =============================================================================
@@ -4260,21 +5649,35 @@ namespace TagTool.Commands.Porting
                 int baseDirSlash = baseOrigScnrName.LastIndexOf('\\');
                 if (baseDirSlash > 0) baseScnrDir = baseOrigScnrName.Substring(0, baseDirSlash + 1);
 
+                bool IsCoreMpBasePrefix(string n)
+                {
+                    return n.StartsWith("objects\\characters\\", StringComparison.OrdinalIgnoreCase) ||
+                           n.StartsWith("objects\\weapons\\", StringComparison.OrdinalIgnoreCase) ||
+                           n.StartsWith("objects\\equipment\\", StringComparison.OrdinalIgnoreCase) ||
+                           n.StartsWith("objects\\multi\\", StringComparison.OrdinalIgnoreCase) ||
+                           n.StartsWith("objects\\powerups\\", StringComparison.OrdinalIgnoreCase) ||
+                           n.StartsWith("objects\\bitmaps\\", StringComparison.OrdinalIgnoreCase) ||
+                           n.StartsWith("ui\\", StringComparison.OrdinalIgnoreCase) ||
+                           n.StartsWith("fx\\", StringComparison.OrdinalIgnoreCase) ||
+                           n.StartsWith("shaders\\", StringComparison.OrdinalIgnoreCase) ||
+                           n.StartsWith("rasterizer\\", StringComparison.OrdinalIgnoreCase) ||
+                           n.StartsWith("globals\\", StringComparison.OrdinalIgnoreCase) ||
+                           n.StartsWith("camera\\", StringComparison.OrdinalIgnoreCase) ||
+                           n.StartsWith("sound\\", StringComparison.OrdinalIgnoreCase) ||
+                           n.StartsWith("levels\\shared\\", StringComparison.OrdinalIgnoreCase);
+                }
+
                 bool KeepBaseOldResource(int i)
                 {
                     var tr = rg.TagResources[i];
                     if (tr?.ParentTag == null) return false;
                     string g = tr.ParentTag.Group.Tag.ToString();
-                    string n = tr.ParentTag.Name ?? "";
+                    // Exclude only the base map's own BSP, lightmap, and sounds (which are streamed).
+                    // Keep all other base-map required resources intact: the base map packs core MP runtime
+                    // resources (objects\multi, objects\equipment, fx\particles, ui\chud) into the same monolithic
+                    // local page anyway, so clearing individual bits saves 0 bytes while risking NULL-resource crashes
+                    // whenever a ported map reuses base-map shaders/gear/vehicles whose child tags weren't re-walked.
                     if (g == "sbsp" || g == "sLdT" || g == "snd!") return false;
-                    // Always keep resources owned by any tag reachable from the ported MCC scenario
-                    // (e.g. reused cross-level bitmaps or base Forge/level assets).
-                    if (portedTagIndices.Contains(tr.ParentTag.Index)) return true;
-                    // Drop only the base map's own unreferenced level folder (e.g. levels\dlc\sandbox\...);
-                    // keep cross-level shared textures used by stock weapons, vehicles, water, and Forge objects
-                    // (e.g. snowbound\airlock_field*, outskirts\ark_sky_cubemap, shared\water_ripples).
-                    if (!string.IsNullOrEmpty(baseScnrDir) && n.StartsWith(baseScnrDir, StringComparison.OrdinalIgnoreCase))
-                        return false;
                     return true;
                 }
 
@@ -4370,31 +5773,35 @@ namespace TagTool.Commands.Porting
                     }
                 }
 
-                // Prune unreachable base-map local OptionalPages under levels\ or objects\levels\ so dead base
-                // level/Forge high-res mip 0 pages don't steal LRU cache headroom from the converted map's textures.
+                // Only prune dead base-map level OptionalPages (e.g. levels\multi\chill\*) when the ported map
+                // does NOT reuse any tags from that base-map level directory (so Lockout reusing chill shaders keeps them).
+                bool reusesBaseScnrDir = !string.IsNullOrEmpty(baseScnrDir) &&
+                    portedByKey.Keys.Any(k => k.StartsWith(baseScnrDir, StringComparison.OrdinalIgnoreCase));
                 int prunedBaseOptPages = 0;
-                for (int i = 0; i < oldResCount; i++)
+                if (!reusesBaseScnrDir && !string.IsNullOrEmpty(baseScnrDir))
                 {
-                    var tr = rg.TagResources[i];
-                    if (tr?.ParentTag == null || tr.SegmentIndex < 0 || tr.SegmentIndex >= rl.Sections.Count) continue;
-                    if (portedTagIndices.Contains(tr.ParentTag.Index)) continue;
-                    string n = tr.ParentTag.Name ?? "";
-                    if (!n.StartsWith("levels\\", StringComparison.OrdinalIgnoreCase) &&
-                        !n.StartsWith("objects\\levels\\", StringComparison.OrdinalIgnoreCase))
-                        continue;
-                    var sec = rl.Sections[tr.SegmentIndex];
-                    if (sec.OptionalPageIndex >= 0 && sec.OptionalPageIndex < rl.Pages.Count &&
-                        rl.Pages[sec.OptionalPageIndex].SharedCacheIndex == -1)
+                    for (int i = 0; i < oldResCount; i++)
                     {
-                        sec.OptionalPageIndex = -1;
-                        sec.OptionalSegmentOffset = -1;
-                        sec.OptionalSizeIndex = -1;
-                        tr.Flags &= ~ResourceData.ResourceDataFlags.HasOptionalData;
-                        prunedBaseOptPages++;
+                        var tr = rg.TagResources[i];
+                        if (tr?.ParentTag == null || tr.SegmentIndex < 0 || tr.SegmentIndex >= rl.Sections.Count) continue;
+                        if (portedTagIndices.Contains(tr.ParentTag.Index)) continue;
+                        string n = tr.ParentTag.Name ?? "";
+                        if (!n.StartsWith(baseScnrDir, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (IsCoreMpBasePrefix(n)) continue;
+                        var sec = rl.Sections[tr.SegmentIndex];
+                        if (sec.OptionalPageIndex >= 0 && sec.OptionalPageIndex < rl.Pages.Count &&
+                            rl.Pages[sec.OptionalPageIndex].SharedCacheIndex == -1)
+                        {
+                            sec.OptionalPageIndex = -1;
+                            sec.OptionalSegmentOffset = -1;
+                            sec.OptionalSizeIndex = -1;
+                            tr.Flags &= ~ResourceData.ResourceDataFlags.HasOptionalData;
+                            prunedBaseOptPages++;
+                        }
                     }
                 }
                 if (prunedBaseOptPages > 0)
-                    Console.WriteLine($"  Pruned {prunedBaseOptPages} unreachable base-map local OptionalPages to free LRU texture pool.");
+                    Console.WriteLine($"  Pruned {prunedBaseOptPages} unused base-level local OptionalPages to free LRU texture pool.");
 
                 // Populate rg.PredictionTable for all newly ported BSP clusters, models, and objects so Halo 3's
                 // main_render demand collector requests and loads their high-res OptionalPages (mip 0) at full native res!
@@ -4498,6 +5905,26 @@ namespace TagTool.Commands.Porting
                         return atomIdx;
                     }
 
+                    // Remove stale base-map scenario cluster molecules (destScnrTag.ID, bspIdx, clusterIdx) from
+                    // PredictionTable! The ported map reuses destScnrTag.ID, so leaving chill.map's old 35 (scnr.ID, 0, ci)
+                    // molecules caused Halo 3 to predict 40-60 unused chill.map textures into the LRUV cache on every cluster!
+                    int destScnrKeyA = unchecked((int)destScnrTag.ID);
+                    int removedStaleScnrMols = 0;
+                    if (ptTable.PredictionMoleculeKeys.Count == ptTable.PredictionMolecules.Count)
+                    {
+                        for (int ki = ptTable.PredictionMoleculeKeys.Count - 1; ki >= 0; ki--)
+                        {
+                            if (ptTable.PredictionMoleculeKeys[ki].IndexA == destScnrKeyA)
+                            {
+                                ptTable.PredictionMoleculeKeys.RemoveAt(ki);
+                                ptTable.PredictionMolecules.RemoveAt(ki);
+                                removedStaleScnrMols++;
+                            }
+                        }
+                    }
+                    if (removedStaleScnrMols > 0)
+                        Console.WriteLine($"  Removed {removedStaleScnrMols} stale base-map scnr PredictionMolecules to free LRUV texture cache.");
+
                     var existingPredKeys = new HashSet<(int, int, int)>();
                     foreach (var k in ptTable.PredictionMoleculeKeys)
                         existingPredKeys.Add((k.IndexA, k.IndexB, k.IndexC));
@@ -4536,7 +5963,10 @@ namespace TagTool.Commands.Porting
                         addedPredMols++;
                     }
 
-                    // Collect skybox and decal palette bitmaps so every BSP cluster predicts them
+                    // Collect skybox and BSP decorator set / cubemap bitmaps so every BSP cluster predicts them.
+                    // (Do NOT dump the entire DecalPalette here: DecalSystem tags already have their own per-cluster
+                    // (decs.ID, 17, 0) molecules predicted by main_render_predict_scenario_tags — putting all decals in
+                    // globalBspAtom inflated every single cluster's LRUV OptionalPage demand by +50 MB!)
                     var globalBspBitms = new HashSet<int>();
                     if (mccScnr.SkyReferences != null)
                     {
@@ -4551,22 +5981,49 @@ namespace TagTool.Commands.Porting
                                         foreach (int b in GetShaderBitms(mat.RenderMethod)) globalBspBitms.Add(b);
                         }
                     }
-                    if (mccScnr.DecalPalette != null)
+                    if (mccScnr.StructureBsps != null)
                     {
-                        foreach (var dp in mccScnr.DecalPalette)
+                        foreach (var bspRef in mccScnr.StructureBsps)
                         {
-                            var decs = GetTagDef<DecalSystem>(dp?.Instance);
-                            if (decs?.Decal != null)
-                                foreach (var d in decs.Decal)
-                                    if (d?.RenderMethod?.ShaderProperties != null)
-                                        foreach (var sp in d.RenderMethod.ShaderProperties)
-                                            if (sp?.TextureConstants != null)
-                                                foreach (var tc in sp.TextureConstants)
-                                                    if (tc?.Bitmap != null && tc.Bitmap.Group.Tag.ToString() == "bitm")
-                                                        globalBspBitms.Add(tc.Bitmap.Index);
+                            if (bspRef?.StructureBsp == null) continue;
+                            var sbspDec = GetTagDef<ScenarioStructureBsp>(bspRef.StructureBsp);
+                            if (sbspDec?.Decorators != null)
+                            {
+                                foreach (var dRef in sbspDec.Decorators)
+                                {
+                                    var dctr = GetTagDef<DecoratorSet>(dRef?.Instance);
+                                    if (dctr?.Texture != null && dctr.Texture.Group.Tag.ToString() == "bitm")
+                                        globalBspBitms.Add(dctr.Texture.Index);
+                                }
+                            }
+                            if (bspRef.Cubemap != null && bspRef.Cubemap.Group.Tag.ToString() == "bitm")
+                                globalBspBitms.Add(bspRef.Cubemap.Index);
                         }
                     }
                     int globalBspAtom = AddPredAtom(BitmsToOptRes(globalBspBitms));
+
+                    // Precompute per-DecalPalette prediction atoms so each BSP cluster predicts ONLY the decals
+                    // actually placed inside that cluster (via sbsp.Clusters[ci].RuntimeDecalStartIndex / Count).
+                    // Note: main_render.cpp skips main_render_predict_scenario_tags once a BSP cluster molecule exists,
+                    // so per-cluster decal atoms MUST be included inside (sbsp.ID, ci, 0) for decals to stream Mip 0!
+                    var decalPalAtoms = new int[mccScnr.DecalPalette?.Count ?? 0];
+                    for (int dpi = 0; dpi < decalPalAtoms.Length; dpi++)
+                    {
+                        decalPalAtoms[dpi] = -1;
+                        var dTag = mccScnr.DecalPalette[dpi]?.Instance;
+                        if (dTag == null) continue;
+                        var ds = GetTagDef<DecalSystem>(dTag);
+                        if (ds?.Decal == null) continue;
+                        var dBitms = new HashSet<int>();
+                        foreach (var d in ds.Decal)
+                            if (d?.RenderMethod?.ShaderProperties != null)
+                                foreach (var sp in d.RenderMethod.ShaderProperties)
+                                    if (sp?.TextureConstants != null)
+                                        foreach (var tc in sp.TextureConstants)
+                                            if (tc?.Bitmap != null && tc.Bitmap.Group.Tag.ToString() == "bitm")
+                                                dBitms.Add(tc.Bitmap.Index);
+                        decalPalAtoms[dpi] = AddPredAtom(BitmsToOptRes(dBitms));
+                    }
 
                     // 1. BSP per-cluster molecules: (sbsp.ID, clusterIdx, 0)
                     if (mccScnr.StructureBsps != null)
@@ -4588,26 +6045,43 @@ namespace TagTool.Commands.Porting
                             int clusterCount = sbsp.Clusters?.Count ?? 0;
                             for (int ci = 0; ci < clusterCount; ci++)
                             {
-                                List<int> clusterAtoms;
-                                if (allBspMatAtoms.Count <= 160)
+                                // Predict exact per-cluster materials (mesh parts + InstanceBuckets parts) AND per-cluster
+                                // placed decals (RuntimeDecalStartIndex .. + RuntimeDecalCount), matching Halo 3's
+                                // predict_structure_cluster_resources without flooding the LRUV cache with whole-map bloat!
+                                var cSet = new HashSet<int>();
+                                if (globalBspAtom >= 0) cSet.Add(globalBspAtom);
+                                var cl = sbsp.Clusters[ci];
+                                if (cl.MeshIndex >= 0 && sbsp.Geometry?.Meshes != null && cl.MeshIndex < sbsp.Geometry.Meshes.Count)
                                 {
-                                    clusterAtoms = allBspMatAtoms;
-                                }
-                                else
-                                {
-                                    var cSet = new HashSet<int>();
-                                    if (globalBspAtom >= 0) cSet.Add(globalBspAtom);
-                                    var cl = sbsp.Clusters[ci];
-                                    if (cl.MeshIndex >= 0 && sbsp.Geometry?.Meshes != null && cl.MeshIndex < sbsp.Geometry.Meshes.Count)
+                                    var mesh = sbsp.Geometry.Meshes[cl.MeshIndex];
+                                    if (mesh?.Parts != null)
+                                        foreach (var part in mesh.Parts)
+                                            if (part.MaterialIndex >= 0 && part.MaterialIndex < matAtoms.Length && matAtoms[part.MaterialIndex] >= 0)
+                                                cSet.Add(matAtoms[part.MaterialIndex]);
+                                    if (mesh?.InstanceBuckets != null)
                                     {
-                                        var mesh = sbsp.Geometry.Meshes[cl.MeshIndex];
-                                        if (mesh?.Parts != null)
-                                            foreach (var part in mesh.Parts)
-                                                if (part.MaterialIndex >= 0 && part.MaterialIndex < matAtoms.Length && matAtoms[part.MaterialIndex] >= 0)
-                                                    cSet.Add(matAtoms[part.MaterialIndex]);
+                                        foreach (var bucket in mesh.InstanceBuckets)
+                                        {
+                                            if (bucket.MeshIndex < 0 || bucket.MeshIndex >= sbsp.Geometry.Meshes.Count) continue;
+                                            var bMesh = sbsp.Geometry.Meshes[bucket.MeshIndex];
+                                            if (bMesh?.Parts != null)
+                                                foreach (var part in bMesh.Parts)
+                                                    if (part.MaterialIndex >= 0 && part.MaterialIndex < matAtoms.Length && matAtoms[part.MaterialIndex] >= 0)
+                                                        cSet.Add(matAtoms[part.MaterialIndex]);
+                                        }
                                     }
-                                    clusterAtoms = cSet.Count > 0 ? cSet.ToList() : allBspMatAtoms.Take(160).ToList();
                                 }
+                                if (cl.RuntimeDecalStartIndex >= 0 && cl.RuntimeDecalCount > 0 && sbsp.RuntimeDecals != null)
+                                {
+                                    int endDec = Math.Min(cl.RuntimeDecalStartIndex + cl.RuntimeDecalCount, sbsp.RuntimeDecals.Count);
+                                    for (int di = cl.RuntimeDecalStartIndex; di < endDec; di++)
+                                    {
+                                        int palIdx = sbsp.RuntimeDecals[di].PaletteIndex;
+                                        if (palIdx >= 0 && palIdx < decalPalAtoms.Length && decalPalAtoms[palIdx] >= 0)
+                                            cSet.Add(decalPalAtoms[palIdx]);
+                                    }
+                                }
+                                List<int> clusterAtoms = cSet.Take(160).ToList();
                                 AddPredMolecule(bspRef.StructureBsp, ci, 0, clusterAtoms);
                             }
                         }
@@ -4628,21 +6102,42 @@ namespace TagTool.Commands.Porting
                         }
                         else if (item.Definition is GameObject gobj && gobj.Model != null)
                         {
+                            var bset = new HashSet<int>();
                             var hlmt = GetTagDef<Model>(gobj.Model);
                             var gmode = GetTagDef<RenderModel>(hlmt?.RenderModel);
                             if (gmode?.Materials != null)
-                            {
-                                var bset = new HashSet<int>();
                                 foreach (var m in gmode.Materials)
                                     if (m?.RenderMethod != null)
                                         foreach (int b in GetShaderBitms(m.RenderMethod)) bset.Add(b);
-                                int a = AddPredAtom(BitmsToOptRes(bset));
-                                if (a >= 0)
+                            // Include FirstPerson weapon models so FP weapons (Automag, Silenced SMG, etc.) stream Mip 0!
+                            if (gobj is Weapon weap && weap.FirstPerson != null)
+                            {
+                                foreach (var fp in weap.FirstPerson)
                                 {
-                                    var aList = new List<int> { a };
-                                    AddPredMolecule(item.Tag, 17, 0, aList);
-                                    AddPredMolecule(item.Tag, 0, 0, aList);
+                                    if (fp?.FirstPersonModel == null) continue;
+                                    var fpMode = GetTagDef<RenderModel>(fp.FirstPersonModel);
+                                    if (fpMode?.Materials != null)
+                                    {
+                                        var fpSet = new HashSet<int>();
+                                        foreach (var m in fpMode.Materials)
+                                            if (m?.RenderMethod != null)
+                                                foreach (int b in GetShaderBitms(m.RenderMethod))
+                                                {
+                                                    fpSet.Add(b);
+                                                    bset.Add(b);
+                                                }
+                                        int fpA = AddPredAtom(BitmsToOptRes(fpSet));
+                                        if (fpA >= 0) AddPredMolecule(fp.FirstPersonModel, 0, 0, new List<int> { fpA });
+                                    }
                                 }
+                            }
+                            int a = AddPredAtom(BitmsToOptRes(bset));
+                            if (a >= 0)
+                            {
+                                var aList = new List<int> { a };
+                                AddPredMolecule(item.Tag, 17, 0, aList);
+                                AddPredMolecule(item.Tag, 16, 0, aList);
+                                AddPredMolecule(item.Tag, 0, 0, aList);
                             }
                         }
                         else if (item.Definition is DecalSystem decs && decs.Decal != null)
@@ -4759,6 +6254,10 @@ namespace TagTool.Commands.Porting
                     signedPages++;
                 }
                 Console.WriteLine($"  Signed {signedPages} local resource pages with Halo 3 salted SHA-1 + AllChecksumsValid.");
+
+                // Ensure Halo 3's optional resource cache (Mip 0 streaming) is ALWAYS enabled on map load
+                // (cache_file_tag_resource_runtime.cpp checks manager->m_buffer.m_size >= gestalt->optional_resource_size).
+                rg.MinimumCompletePageableDataSize = 1;
 
                 bindingField?.SetValue(dest, true);
                 try
